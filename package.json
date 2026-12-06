@@ -11,7 +11,9 @@
     "./eslint": "./dist/eslint/index.js",
     "./verify": "./dist/verify/index.js"
   },
+  "files": ["dist", "skills", "templates", "README.md"],
   "scripts": {
+    "prepare": "npm run build",
     "build": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then((fs) => fs.chmodSync('dist/cli/index.js', 0o755))\"",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
