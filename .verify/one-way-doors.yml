@@ -1,0 +1,19 @@
+version: 1
+rules:
+  - id: skills-behavior
+    description: Modifying opt-in agent skills changes workflow instructions across projects
+    paths:
+      - "skills/**/SKILL.md"
+    action: require_human_review
+  - id: eslint-rules
+    description: Modifying shared ESLint rules changes static enforcement across repositories
+    paths:
+      - "src/eslint/**"
+    action: require_human_review
+  - id: ci-and-package
+    description: Modifying package bin/exports or CI templates affects downstream automation
+    paths:
+      - "package.json"
+      - "templates/github/**"
+      - ".github/**"
+    action: require_human_review

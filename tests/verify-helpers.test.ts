@@ -1,0 +1,204 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createProofRun,
+  startManagedProcess,
+  stopManagedProcess,
+  waitForHttpReady,
+  waitForLogPattern,
+} from "../src/verify/index.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pb-verify-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop();
+    if (d) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe("verify runtime helpers", () => {
+  it("updates latest symlink only on finalize and rejects runId traversal", () => {
+    const baseDir = makeTempDir();
+
+    expect(() => createProofRun(baseDir, "demo-repo", "../../escape")).toThrow(/Invalid runId/);
+    expect(() => createProofRun(baseDir, "demo-repo", "..")).toThrow(/Invalid runId/);
+
+    const run = createProofRun(baseDir, "demo-repo", "run-test-1");
+    expect(fs.existsSync(path.join(baseDir, "latest"))).toBe(false);
+
+    run.saveArtifact("shot.png", Buffer.from("PNG"), "Sample screenshot", "screenshot");
+    run.addCheck({
+      id: "smoke",
+      name: "Smoke check",
+      kind: "runtime",
+      status: "PASS",
+      redObserved: "Failed before fix",
+      greenObserved: "Passed after fix",
+    });
+
+    const finalized = run.finalize({
+      doorsStatus: "TWO_WAY_DOOR",
+      summary: "All checks green",
+    });
+
+    expect(finalized.bundle.overallStatus).toBe("PASS");
+    expect(fs.existsSync(finalized.proofJsonPath)).toBe(true);
+    expect(fs.existsSync(finalized.proofMdPath)).toBe(true);
+    expect(fs.readFileSync(finalized.proofMdPath, "utf8")).toContain("Smoke check");
+    expect(fs.lstatSync(path.join(baseDir, "latest")).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(path.join(baseDir, "latest"))).toBe("run-test-1");
+  });
+
+  it("spawns and cleanly stops a managed HTTP server process", async () => {
+    const dir = makeTempDir();
+    const logFile = path.join(dir, "server.log");
+    const serverScript = path.join(dir, "srv.mjs");
+    fs.writeFileSync(
+      serverScript,
+      `
+import http from "node:http";
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "text/html" });
+  res.end("<html><body>READY_MARKER</body></html>");
+});
+srv.listen(0, "127.0.0.1", () => {
+  const addr = srv.address();
+  console.log("LISTENING:" + addr.port);
+});
+`,
+      "utf8"
+    );
+
+    const proc = startManagedProcess(process.execPath, [serverScript], { cwd: dir, logFile });
+    try {
+      const match = await waitForLogPattern(logFile, /LISTENING:(\d+)/, 5000);
+      const port = Number(match[1]);
+      expect(port).toBeGreaterThan(0);
+
+      await waitForHttpReady(`http://127.0.0.1:${port}`, {
+        timeoutMs: 5000,
+        validateBody: (body) => body.includes("READY_MARKER"),
+      });
+
+      const resp = await fetch(`http://127.0.0.1:${port}`);
+      const text = await resp.text();
+      expect(resp.status).toBe(200);
+      expect(text).toContain("READY_MARKER");
+    } finally {
+      await stopManagedProcess(proc);
+    }
+
+    expect(proc.exited).toBe(true);
+  });
+
+  it("kills stubborn grandchildren in the process group even after parent exits on SIGTERM", async () => {
+    const dir = makeTempDir();
+    const logFile = path.join(dir, "grandchild.log");
+    const parentScript = path.join(dir, "parent.mjs");
+    const grandchildScript = path.join(dir, "grandchild.mjs");
+
+    fs.writeFileSync(
+      grandchildScript,
+      `
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 1000);
+console.log("GRANDCHILD_PID:" + process.pid);
+`,
+      "utf8"
+    );
+
+    fs.writeFileSync(
+      parentScript,
+      `
+import { spawn } from "node:child_process";
+const child = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: "inherit" });
+process.on("SIGTERM", () => {
+  process.exit(0);
+});
+setInterval(() => {}, 1000);
+console.log("PARENT_STARTED:" + child.pid);
+`,
+      "utf8"
+    );
+
+    const proc = startManagedProcess(process.execPath, [parentScript], { cwd: dir, logFile });
+    let grandchildPid = 0;
+    try {
+      const match = await waitForLogPattern(logFile, /GRANDCHILD_PID:(\d+)/, 5000);
+      grandchildPid = Number(match[1]);
+      expect(isPidAlive(grandchildPid)).toBe(true);
+    } finally {
+      await stopManagedProcess(proc, 200);
+    }
+
+    expect(proc.exited).toBe(true);
+    expect(isPidAlive(grandchildPid)).toBe(false);
+  });
+
+  it("refuses artifact writes through symlinks and refuses overwriting a real latest directory", () => {
+    const baseDir = makeTempDir();
+    const outsideDir = makeTempDir();
+    const run = createProofRun(baseDir, "demo-repo", "run-safe");
+
+    const pwnedPath = path.join(outsideDir, "pwned.txt");
+    fs.symlinkSync(pwnedPath, path.join(run.runDir, "escape-link.txt"));
+    expect(() => run.saveArtifact("escape-link.txt", "BAD", "Escape", "log")).toThrow(/symlink/i);
+    expect(fs.existsSync(pwnedPath)).toBe(false);
+
+    fs.symlinkSync(outsideDir, path.join(run.runDir, "escape-dir"));
+    expect(() => run.saveArtifact("escape-dir/nested.txt", "BAD", "Nested escape", "log")).toThrow(/escaping/i);
+    expect(fs.existsSync(path.join(outsideDir, "nested.txt"))).toBe(false);
+
+    fs.mkdirSync(path.join(baseDir, "latest"), { recursive: true });
+    run.saveArtifact("ok.png", Buffer.from("PNG"), "Valid", "screenshot");
+    run.addCheck({ id: "c1", name: "Valid check", kind: "runtime", status: "PASS" });
+
+    expect(() => run.finalize({ doorsStatus: "TWO_WAY_DOOR" })).toThrow(/non-symlink directory/i);
+    expect(fs.existsSync(path.join(run.runDir, "proof.json"))).toBe(false);
+  });
+
+  it("refuses symlinked runDir and symlinked proof.json/log targets", () => {
+    const baseDir = makeTempDir();
+    const outsideDir = makeTempDir();
+
+    fs.symlinkSync(outsideDir, path.join(baseDir, "sym-run"));
+    expect(() => createProofRun(baseDir, "demo-repo", "sym-run")).toThrow(/symlinked runDir/i);
+
+    const run = createProofRun(baseDir, "demo-repo", "clean-run");
+    const outsideProof = path.join(outsideDir, "pj.json");
+    fs.symlinkSync(outsideProof, path.join(run.runDir, "proof.json"));
+    run.saveArtifact("ok.png", Buffer.from("PNG"), "Valid", "screenshot");
+    run.addCheck({ id: "c1", name: "Valid check", kind: "runtime", status: "PASS" });
+
+    expect(() => run.finalize({ doorsStatus: "TWO_WAY_DOOR" })).toThrow(/symlink/i);
+    expect(fs.existsSync(outsideProof)).toBe(false);
+
+    const outsideLog = path.join(outsideDir, "proc.log");
+    fs.symlinkSync(outsideLog, path.join(run.runDir, "proc.log"));
+    expect(() =>
+      startManagedProcess(process.execPath, ["-e", "process.exit(0)"], {
+        cwd: run.runDir,
+        logFile: path.join(run.runDir, "proc.log"),
+      })
+    ).toThrow(/symlinked log/i);
+    expect(fs.existsSync(outsideLog)).toBe(false);
+  });
+});

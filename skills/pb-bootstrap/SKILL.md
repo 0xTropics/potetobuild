@@ -1,0 +1,29 @@
+---
+name: pb-bootstrap
+description: One-time per-repo environment setup for potetobuild (static gate, boundaries, one-way doors, feature map, and runnable runtime verification). Invoke explicitly when setting up a repo before feature/PR automation.
+disable-model-invocation: true
+---
+
+# Bootstrap Repo Verification Environment
+
+Set up Layers 1-3 of the trust pyramid in the target repository before trusting agent-driven PRs. Do not leave unexecuted verification scripts or placeholder maps behind.
+
+## Steps
+
+1. **Interview the repo (read-only):**
+   - Inspect `package.json`, framework configs (`next.config.*`, `tsconfig.json`, `eslint.config.*`), test setup, directory structure, and irreversible paths (DB migrations, auth, billing/Stripe, deploy workflows, outbound emails/webhooks).
+   - Identify the top 3-5 user-facing features and how a real user reaches and verifies each one.
+
+2. **Scaffold deterministic config:**
+   - Run `potetobuild init --stack <nextjs|node|generic>` (or write/update `.verify/boundaries.json`, `.verify/one-way-doors.yml`, `.verify/feature-map.md`, `.verify/runtime.mjs`, `.github/pull_request_template.md`, and `.github/workflows/potetobuild-ci.yml` to match repo conventions).
+   - Keep `AGENTS.md` lean (`<= 120` lines) with exact commands, boundaries, and pointers; create `CLAUDE.md` with `@AGENTS.md`.
+   - Wire `potetobuild/eslint` (`no-cross-boundary-imports`, `no-footguns`, `no-excuse-comments`) into `eslint.config.*`.
+
+3. **Author concrete verification:**
+   - Replace starter entries in `.verify/feature-map.md` with real features (`**Reach:**` and `**Proof:**`, zero placeholders).
+   - Implement `.verify/runtime.mjs` using `potetobuild/verify` helpers (`startManagedProcess`, `waitForHttpReady`, `stopManagedProcess`, `createProofRun`) to launch the real app, exercise features like a real user, capture screenshots/logs, and always tear down spawned processes in `finally`.
+   - Wire `verify:static` and `verify:runtime` scripts into `package.json`.
+
+4. **Execute end-to-end before finishing:**
+   - Run `npm run verify:static` and `npm run verify:runtime`.
+   - Run `potetobuild proof-summary --run-dir .verify/artifacts/latest` and confirm `proof.md` and every referenced artifact exist and are non-empty.

@@ -1,0 +1,6 @@
+node_modules/
+dist/
+coverage/
+.verify/artifacts/
+*.tgz
+.DS_Store

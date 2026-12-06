@@ -1,0 +1,388 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  type ProofArtifact,
+  type ProofBundle,
+  type ProofCheckResult,
+  isSubpath,
+  renderProofMarkdown,
+  validateProofBundle,
+} from "../core/proof.js";
+
+export interface ManagedProcessOptions {
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  logFile: string;
+}
+
+export interface ManagedProcessHandle {
+  pid: number;
+  cmd: string;
+  logFile: string;
+  child: ChildProcess;
+  exited: boolean;
+  exitCode: number | null;
+}
+
+export interface WaitForHttpOptions {
+  timeoutMs?: number;
+  intervalMs?: number;
+  validateBody?: (body: string, response: Response) => boolean;
+}
+
+const VALID_RUN_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Spawn a child process in its own process group and log stdout/stderr to `logFile`.
+ */
+export function startManagedProcess(
+  cmd: string,
+  args: string[],
+  options: ManagedProcessOptions
+): ManagedProcessHandle {
+  const absLogFile = path.resolve(options.logFile);
+  fs.mkdirSync(path.dirname(absLogFile), { recursive: true });
+  try {
+    const logStat = fs.lstatSync(absLogFile);
+    if (logStat.isSymbolicLink()) {
+      throw new Error(`Refusing to open symlinked log file '${absLogFile}'.`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_APPEND |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const logFd = fs.openSync(absLogFile, openFlags, 0o644);
+
+  const child = spawn(cmd, args, {
+    cwd: options.cwd,
+    env: options.env ?? process.env,
+    detached: process.platform !== "win32",
+    stdio: ["ignore", logFd, logFd],
+  });
+
+  if (!child.pid) {
+    fs.closeSync(logFd);
+    throw new Error(`Failed to spawn managed process '${cmd} ${args.join(" ")}'`);
+  }
+
+  const handle: ManagedProcessHandle = {
+    pid: child.pid,
+    cmd,
+    logFile: options.logFile,
+    child,
+    exited: false,
+    exitCode: null,
+  };
+
+  child.once("exit", (code) => {
+    handle.exited = true;
+    handle.exitCode = code;
+  });
+
+  child.once("close", () => {
+    try {
+      fs.closeSync(logFd);
+    } catch {
+      return;
+    }
+  });
+
+  return handle;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function signalProcessGroup(handle: ManagedProcessHandle, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-handle.pid, signal);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ESRCH") {
+        throw err;
+      }
+    }
+  }
+  try {
+    handle.child.kill(signal);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+  }
+}
+
+/**
+ * Stop the entire managed process group spawned by `startManagedProcess` (SIGTERM then SIGKILL).
+ */
+export async function stopManagedProcess(handle: ManagedProcessHandle, graceMs = 3000): Promise<void> {
+  const initialGroupAlive = process.platform !== "win32" && isProcessGroupAlive(handle.pid);
+  if (handle.exited && !initialGroupAlive) return;
+
+  signalProcessGroup(handle, "SIGTERM");
+
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    const stillAlive = !handle.exited || (process.platform !== "win32" && isProcessGroupAlive(handle.pid));
+    if (!stillAlive) return;
+    await sleep(40);
+  }
+
+  signalProcessGroup(handle, "SIGKILL");
+  const killDeadline = Date.now() + 1000;
+  while (Date.now() < killDeadline) {
+    const stillAlive = !handle.exited || (process.platform !== "win32" && isProcessGroupAlive(handle.pid));
+    if (!stillAlive) return;
+    await sleep(30);
+  }
+}
+
+/**
+ * Poll `url` until it returns HTTP 2xx and passes an optional response-body predicate.
+ */
+export async function waitForHttpReady(url: string, options: WaitForHttpOptions = {}): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 15000;
+  const intervalMs = options.intervalMs ?? 150;
+  const deadline = Date.now() + timeoutMs;
+  let lastReason = "no response received";
+
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(Math.min(3000, Math.max(500, deadline - Date.now()))),
+      });
+      const body = await response.text();
+      if (response.ok && (!options.validateBody || options.validateBody(body, response))) {
+        return;
+      }
+      lastReason = `HTTP ${response.status} failed readiness predicate`;
+    } catch (err) {
+      lastReason = err instanceof Error ? err.message : String(err);
+    }
+    await sleep(intervalMs);
+  }
+
+  throw new Error(`Timed out waiting for ${url} after ${timeoutMs}ms (${lastReason})`);
+}
+
+/**
+ * Poll a managed process log file until `pattern` matches and return the RegExp match.
+ */
+export async function waitForLogPattern(
+  logFile: string,
+  pattern: RegExp,
+  timeoutMs = 10000
+): Promise<RegExpExecArray> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(logFile)) {
+      const content = fs.readFileSync(logFile, "utf8");
+      const match = pattern.exec(content);
+      if (match) return match;
+    }
+    await sleep(50);
+  }
+  throw new Error(`Timed out waiting for log pattern ${String(pattern)} in ${logFile}`);
+}
+
+export interface ProofRunController {
+  runId: string;
+  runDir: string;
+  saveArtifact: (
+    relPath: string,
+    content: string | Buffer,
+    label: string,
+    kind: ProofArtifact["kind"]
+  ) => string;
+  registerArtifact: (relPath: string, label: string, kind: ProofArtifact["kind"]) => string;
+  addCheck: (check: ProofCheckResult) => void;
+  finalize: (meta?: {
+    doorsStatus?: ProofBundle["doorsStatus"];
+    summary?: string;
+  }) => {
+    bundle: ProofBundle;
+    proofJsonPath: string;
+    proofMdPath: string;
+  };
+}
+
+function assertLatestWritable(absBase: string): void {
+  const latestLink = path.join(absBase, "latest");
+  try {
+    const existing = fs.lstatSync(latestLink);
+    if (existing.isDirectory() && !existing.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite non-symlink directory at ${latestLink}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
+
+function assertSafeWriteTarget(runDir: string, target: string): void {
+  if (!isSubpath(runDir, target) || path.resolve(target) === path.resolve(runDir)) {
+    throw new Error(`Artifact target '${target}' must be a file path inside '${runDir}'.`);
+  }
+  const realRunDir = fs.realpathSync(runDir);
+
+  let existingTargetStat: fs.Stats | null = null;
+  try {
+    existingTargetStat = fs.lstatSync(target);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (existingTargetStat?.isSymbolicLink()) {
+    throw new Error(`Refusing to write artifact through symlink '${target}'.`);
+  }
+
+  let cursor = path.dirname(target);
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  const realAncestor = fs.realpathSync(cursor);
+  if (!isSubpath(realRunDir, realAncestor)) {
+    throw new Error(`Refusing to write artifact into symlinked path escaping '${runDir}' (${realAncestor}).`);
+  }
+}
+
+function updateLatestSymlink(absBase: string, runId: string): void {
+  const latestLink = path.join(absBase, "latest");
+  try {
+    const existing = fs.lstatSync(latestLink);
+    if (existing.isSymbolicLink() || existing.isFile()) {
+      fs.unlinkSync(latestLink);
+    } else if (existing.isDirectory()) {
+      throw new Error(`Refusing to overwrite non-symlink directory at ${latestLink}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  try {
+    fs.symlinkSync(runId, latestLink, "dir");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+  }
+}
+
+/**
+ * Initialize a persisted proof run directory and update `<baseArtifactsDir>/latest` on finalize.
+ */
+export function createProofRun(
+  baseArtifactsDir: string,
+  repoName: string,
+  explicitRunId?: string
+): ProofRunController {
+  if (explicitRunId !== undefined) {
+    if (!VALID_RUN_ID_RE.test(explicitRunId) || explicitRunId === "." || explicitRunId === "..") {
+      throw new Error(
+        `Invalid runId '${explicitRunId}': must match /^[A-Za-z0-9._-]+$/ and must not be '.' or '..'.`
+      );
+    }
+  }
+
+  const absBase = path.resolve(baseArtifactsDir);
+  fs.mkdirSync(absBase, { recursive: true });
+  const runId = explicitRunId ?? new Date().toISOString().replace(/[:.]/g, "-");
+  const runDir = path.resolve(absBase, runId);
+  if (!isSubpath(absBase, runDir) || runDir === absBase) {
+    throw new Error(`runDir '${runDir}' must resolve inside '${absBase}'.`);
+  }
+  try {
+    const existingRunStat = fs.lstatSync(runDir);
+    if (existingRunStat.isSymbolicLink()) {
+      throw new Error(`Refusing to use symlinked runDir '${runDir}'.`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  fs.mkdirSync(runDir, { recursive: true });
+  const realBase = fs.realpathSync(absBase);
+  const realRunDir = fs.realpathSync(runDir);
+  if (!isSubpath(realBase, realRunDir) || realRunDir === realBase) {
+    throw new Error(`runDir '${runDir}' resolves outside '${absBase}' (${realRunDir}).`);
+  }
+
+  const checks: ProofCheckResult[] = [];
+  const artifacts: ProofArtifact[] = [];
+
+  function resolveInsideRunDir(relPath: string): string {
+    const resolved = path.resolve(runDir, relPath);
+    if (!isSubpath(runDir, resolved)) {
+      throw new Error(`Artifact path '${relPath}' must stay inside '${runDir}'`);
+    }
+    return resolved;
+  }
+
+  return {
+    runId,
+    runDir,
+
+    saveArtifact(relPath, content, label, kind) {
+      const target = resolveInsideRunDir(relPath);
+      assertSafeWriteTarget(runDir, target);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+      artifacts.push({ label, path: relPath, kind });
+      return target;
+    },
+
+    registerArtifact(relPath, label, kind) {
+      const target = resolveInsideRunDir(relPath);
+      assertSafeWriteTarget(runDir, target);
+      artifacts.push({ label, path: relPath, kind });
+      return target;
+    },
+
+    addCheck(check) {
+      checks.push(check);
+    },
+
+    finalize(meta = {}) {
+      const overallStatus = checks.length > 0 && checks.every((c) => c.status === "PASS") ? "PASS" : "FAIL";
+      const bundle: ProofBundle = {
+        version: 1,
+        runId,
+        timestamp: new Date().toISOString(),
+        repoName,
+        overallStatus,
+        ...(meta.doorsStatus ? { doorsStatus: meta.doorsStatus } : {}),
+        ...(meta.summary ? { summary: meta.summary } : {}),
+        checks,
+        artifacts,
+      };
+
+      const validationErrors = validateProofBundle(bundle, runDir);
+      if (validationErrors.length > 0) {
+        throw new Error(`Proof bundle validation failed:\n${validationErrors.join("\n")}`);
+      }
+
+      assertLatestWritable(absBase);
+
+      const proofJsonPath = path.join(runDir, "proof.json");
+      const proofMdPath = path.join(runDir, "proof.md");
+      assertSafeWriteTarget(runDir, proofJsonPath);
+      assertSafeWriteTarget(runDir, proofMdPath);
+      fs.writeFileSync(proofJsonPath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
+      fs.writeFileSync(proofMdPath, renderProofMarkdown(bundle), "utf8");
+      updateLatestSymlink(absBase, runId);
+
+      return { bundle, proofJsonPath, proofMdPath };
+    },
+  };
+}

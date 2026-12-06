@@ -1,0 +1,48 @@
+# Prerequisite: install potetobuild as a git or local devDependency in this repo
+# so `potetobuild` bin (`npm run check:doors`) and `potetobuild/eslint` resolve in CI.
+name: potetobuild Gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run verify:static
+
+      - name: Classify one-way doors
+        id: doors
+        shell: bash
+        env:
+          HAS_DOOR_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'one-way-door-approved') }}
+        run: |
+          set +e
+          npm run --silent check:doors -- --base "origin/${{ github.base_ref }}" --json > doors.json
+          code=$?
+          set -e
+          cat doors.json
+          if [ "$code" -eq 2 ]; then
+            echo "## Door Classification: HUMAN_REVIEW_REQUIRED" >> "$GITHUB_STEP_SUMMARY"
+            echo "This PR touches one-way-door paths or patterns." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$HAS_DOOR_APPROVAL" != "true" ]; then
+              echo "::error::One-way-door change requires human review and the 'one-way-door-approved' PR label."
+              exit 1
+            fi
+          elif [ "$code" -ne 0 ]; then
+            exit "$code"
+          else
+            echo "## Door Classification: TWO_WAY_DOOR" >> "$GITHUB_STEP_SUMMARY"
+          fi

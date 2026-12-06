@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "include": ["src/**/*.ts"],
+  "ignore": ["**/node_modules/**", "**/dist/**", "**/coverage/**"],
+  "rules": [
+    {
+      "id": "core-isolation",
+      "from": "src/core/**",
+      "disallow": ["src/cli/**", "src/verify/**", "src/eslint/**"],
+      "allowTypeOnly": false,
+      "message": "src/core must remain pure and cannot import src/cli, src/verify, or src/eslint."
+    },
+    {
+      "id": "eslint-isolation",
+      "from": "src/eslint/**",
+      "disallow": ["src/cli/**", "src/verify/**"],
+      "allowTypeOnly": false,
+      "message": "src/eslint may import src/core only and cannot import src/cli or src/verify."
+    },
+    {
+      "id": "verify-isolation",
+      "from": "src/verify/**",
+      "disallow": ["src/cli/**"],
+      "allowTypeOnly": false,
+      "message": "src/verify cannot depend on src/cli."
+    }
+  ]
+}
