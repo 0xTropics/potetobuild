@@ -1,14 +1,29 @@
 import fs from "node:fs";
 import path from "node:path";
-import picomatch from "picomatch";
 import ts from "typescript";
+import { compileGlobMatcher } from "./glob.js";
+
+export type FileDirective = "use client" | "use server";
 
 export interface BoundaryRule {
   id: string;
   from: string;
+  fromDirective?: FileDirective;
   disallow: string[];
   allowTypeOnly?: boolean;
   message: string;
+}
+
+export interface BoundaryRuleStats {
+  ruleId: string;
+  matchedFiles: number;
+}
+
+export interface BoundaryCheckReport {
+  violations: BoundaryViolation[];
+  ruleStats: BoundaryRuleStats[];
+  warnings: string[];
+  checkedFiles: number;
 }
 
 export interface BoundariesConfig {
@@ -86,6 +101,35 @@ function readSpecifierArg(arg: ts.Expression): string | null {
     return `${arg.head.text}*`;
   }
   return null;
+}
+
+function detectDirectiveFromSourceFile(sourceFile: ts.SourceFile): FileDirective | null {
+  for (const stmt of sourceFile.statements) {
+    if (!ts.isExpressionStatement(stmt) || !ts.isStringLiteral(stmt.expression)) {
+      break;
+    }
+    // Use raw source slice (not decoded .text) so escaped sequences like "use\x20client" match ESTree node.directive parity.
+    const raw = stmt.expression.getText(sourceFile);
+    const text = raw.slice(1, -1);
+    if (text === "use client" || text === "use server") {
+      return text;
+    }
+  }
+  return null;
+}
+
+/**
+ * Inspect top-level leading directive prologues in a TS/JS source file for `"use client"` or `"use server"`.
+ */
+export function detectFileDirective(source: string, fileName = "file.tsx"): FileDirective | null {
+  const sourceFile = ts.createSourceFile(
+    fileName,
+    source,
+    ts.ScriptTarget.Latest,
+    false,
+    scriptKindForFile(fileName)
+  );
+  return detectDirectiveFromSourceFile(sourceFile);
 }
 
 /**
@@ -219,6 +263,11 @@ export function parseBoundariesConfig(jsonText: string): BoundariesConfig {
     if (typeof r.from !== "string" || r.from.trim().length === 0) {
       throw new Error(`boundaries rule '${r.id}' is missing a non-empty 'from' glob.`);
     }
+    if (r.fromDirective !== undefined && r.fromDirective !== "use client" && r.fromDirective !== "use server") {
+      throw new Error(
+        `boundaries rule '${r.id}' 'fromDirective' must be 'use client' or 'use server', got ${String(r.fromDirective)}.`
+      );
+    }
     if (!Array.isArray(r.disallow) || r.disallow.length === 0 || r.disallow.some((x) => typeof x !== "string")) {
       throw new Error(`boundaries rule '${r.id}' 'disallow' must be a non-empty string array.`);
     }
@@ -231,6 +280,7 @@ export function parseBoundariesConfig(jsonText: string): BoundariesConfig {
     return {
       id: r.id.trim(),
       from: r.from.trim(),
+      ...(r.fromDirective !== undefined ? { fromDirective: r.fromDirective } : {}),
       disallow: (r.disallow as string[]).map((d) => d.trim()),
       allowTypeOnly: r.allowTypeOnly ?? false,
       message: r.message.trim(),
@@ -475,6 +525,17 @@ export function resolveSpecifierTarget(
   return specifier;
 }
 
+function matchesRuleTarget(
+  rule: BoundaryRule,
+  fromMatcher: (input: string) => boolean,
+  fileNorm: string,
+  fileDirective: FileDirective | null | undefined
+): boolean {
+  if (!fromMatcher(fileNorm)) return false;
+  if (rule.fromDirective === undefined) return true;
+  return fileDirective === rule.fromDirective;
+}
+
 /**
  * Evaluate extracted imports from one file against boundary rules.
  */
@@ -483,16 +544,17 @@ export function evaluateFileImportsAgainstRules(
   imports: ExtractedImport[],
   rules: BoundaryRule[],
   rootDir?: string,
-  pathAliases?: TsconfigPathAliases
+  pathAliases?: TsconfigPathAliases,
+  fileDirective?: FileDirective | null
 ): BoundaryViolation[] {
   const fileNorm = normalizePosix(importerRelPath);
   const violations: BoundaryViolation[] = [];
 
   const applicable = rules
-    .filter((rule) => picomatch(rule.from, { dot: true })(fileNorm))
+    .filter((rule) => matchesRuleTarget(rule, compileGlobMatcher(rule.from), fileNorm, fileDirective))
     .map((rule) => ({
       rule,
-      disallowMatchers: rule.disallow.map((glob) => picomatch(glob, { dot: true })),
+      disallowMatchers: rule.disallow.map((glob) => compileGlobMatcher(glob)),
     }));
 
   if (applicable.length === 0) return violations;
@@ -520,8 +582,8 @@ export function evaluateFileImportsAgainstRules(
 }
 
 function collectMatchingFiles(rootDir: string, include: string[], ignore: string[]): string[] {
-  const includeMatchers = include.map((g) => picomatch(g, { dot: true }));
-  const ignoreMatchers = ignore.map((g) => picomatch(g, { dot: true }));
+  const includeMatchers = include.map((g) => compileGlobMatcher(g));
+  const ignoreMatchers = ignore.map((g) => compileGlobMatcher(g));
   const results: string[] = [];
 
   function walk(absDir: string, relDir: string): void {
@@ -548,19 +610,91 @@ function collectMatchingFiles(rootDir: string, include: string[], ignore: string
 }
 
 /**
- * Check all matching source files in `rootDir` against the boundaries configuration.
+ * Collect sorted workspace-relative POSIX paths matching the boundaries include/ignore globs.
  */
-export function checkBoundariesInDir(rootDir: string, config: BoundariesConfig): BoundaryViolation[] {
+export function collectBoundaryFiles(rootDir: string, config: BoundariesConfig): string[] {
+  return collectMatchingFiles(path.resolve(rootDir), config.include, config.ignore ?? []);
+}
+
+/**
+ * Check all matching source files in `rootDir` against the boundaries configuration and report rule match stats.
+ */
+export function checkBoundariesWithReport(rootDir: string, config: BoundariesConfig): BoundaryCheckReport {
   const absRoot = path.resolve(rootDir);
   const files = collectMatchingFiles(absRoot, config.include, config.ignore ?? []);
   const aliases = loadTsconfigPathAliases(absRoot);
   const allViolations: BoundaryViolation[] = [];
 
+  const compiled = config.rules.map((rule) => ({
+    rule,
+    fromMatcher: compileGlobMatcher(rule.from),
+    disallowMatchers: rule.disallow.map((glob) => compileGlobMatcher(glob)),
+    matchedFiles: 0,
+  }));
+
   for (const relFile of files) {
+    const fileNorm = normalizePosix(relFile);
+    const needDirectiveCheck = compiled.some((c) => c.rule.fromDirective !== undefined && c.fromMatcher(fileNorm));
+    const potentialMatch = compiled.some((c) => c.fromMatcher(fileNorm));
+    if (!potentialMatch) continue;
+
     const content = fs.readFileSync(path.join(absRoot, relFile), "utf8");
+    const fileDirective = needDirectiveCheck ? detectFileDirective(content, relFile) : null;
+
+    const applicable = compiled.filter((entry) =>
+      matchesRuleTarget(entry.rule, entry.fromMatcher, fileNorm, fileDirective)
+    );
+    if (applicable.length === 0) continue;
+
+    for (const entry of applicable) {
+      entry.matchedFiles++;
+    }
+
     const imports = extractImports(content, relFile);
-    allViolations.push(...evaluateFileImportsAgainstRules(relFile, imports, config.rules, absRoot, aliases));
+    for (const imp of imports) {
+      const resolvedTarget = resolveSpecifierTarget(fileNorm, imp.specifier, absRoot, aliases);
+      for (const entry of applicable) {
+        if (entry.rule.allowTypeOnly === true && imp.isTypeOnly) {
+          continue;
+        }
+        if (entry.disallowMatchers.some((isMatch) => isMatch(resolvedTarget))) {
+          allViolations.push({
+            file: fileNorm,
+            line: imp.line,
+            specifier: imp.specifier,
+            resolvedTarget,
+            ruleId: entry.rule.id,
+            message: entry.rule.message,
+          });
+        }
+      }
+    }
   }
 
-  return allViolations;
+  const ruleStats: BoundaryRuleStats[] = compiled.map((entry) => ({
+    ruleId: entry.rule.id,
+    matchedFiles: entry.matchedFiles,
+  }));
+
+  const warnings: string[] = [];
+  for (const entry of compiled) {
+    if (entry.matchedFiles === 0) {
+      const directiveNote = entry.rule.fromDirective ? `, fromDirective '${entry.rule.fromDirective}'` : "";
+      warnings.push(`Boundary rule '${entry.rule.id}' (${entry.rule.from}${directiveNote}) matched 0 files.`);
+    }
+  }
+
+  return {
+    violations: allViolations,
+    ruleStats,
+    warnings,
+    checkedFiles: files.length,
+  };
+}
+
+/**
+ * Check all matching source files in `rootDir` against the boundaries configuration.
+ */
+export function checkBoundariesInDir(rootDir: string, config: BoundariesConfig): BoundaryViolation[] {
+  return checkBoundariesWithReport(rootDir, config).violations;
 }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkBoundariesInDir, parseBoundariesConfig } from "../core/boundaries.js";
+import { checkBoundariesWithReport, parseBoundariesConfig } from "../core/boundaries.js";
 import { type DiffInput, evaluateOneWayDoors, parseOneWayDoorsConfig } from "../core/doors.js";
 import { type ProofBundle, renderProofMarkdown, validateProofBundle } from "../core/proof.js";
 import { checkRepoStructure } from "../core/repo-check.js";
@@ -44,9 +44,9 @@ const SCHEMAS: Record<string, CommandSchema> = {
   },
   "check-boundaries": {
     name: "check-boundaries",
-    usage: "potetobuild check-boundaries [dir] [--config <path>] [--json]",
+    usage: "potetobuild check-boundaries [dir] [--config <path>] [--strict-unused] [--json]",
     valueFlags: ["config"],
-    boolFlags: ["json"],
+    boolFlags: ["strict-unused", "json"],
     maxPositional: 1,
   },
   "check-repo": {
@@ -206,20 +206,39 @@ rules:
       - "drizzle/**"
     action: require_human_review
   - id: destructive-sql
-    description: Destructive SQL statements require human approval
+    description: Destructive SQL statements in SQL files require human approval
     paths:
       - "**/*.sql"
-      - "src/**/*.{ts,tsx,js,mjs}"
     contentPatterns:
-      - "DROP\\\\s+TABLE"
-      - "TRUNCATE\\\\s+TABLE"
+      - '(?<![\\w-])DROP\\s+TABLE(?![\\w-])'
+      - '(?<![\\w-])TRUNCATE\\s+TABLE(?![\\w-])'
+    action: require_human_review
+  - id: destructive-sql-in-code
+    description: Destructive SQL queries in source code require human approval
+    paths:
+      - "{src,app,lib,server,pages,db}/**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}"
+    caseSensitive: true
+    contentPatterns:
+      - '(?<![\\w-])[Dd][Rr][Oo][Pp]\\s+[Tt][Aa][Bb][Ll][Ee](?:\\s+[Ii][Ff]\\s+[Ee][Xx][Ii][Ss][Tt][Ss])?\\s+["''\`\\[]?[A-Za-z_$][\\w$.{}-]*'
+      - '(?<![\\w-])TRUNCATE(?:\\s+[Tt][Aa][Bb][Ll][Ee])?\\s+["''\`\\[]?[A-Za-z_$][\\w$.{}-]*'
     action: require_human_review
   - id: billing-auth-deploy
-    description: Auth, billing, outbound sends, and CI/deploy config are one-way doors
+    description: Auth, billing, verification rules, dependencies, and CI/deploy config are one-way doors
     paths:
       - "**/*stripe*"
       - "**/*billing*"
+      - ".verify/one-way-doors.yml"
+      - ".verify/boundaries.json"
+      - ".verify/feature-map.md"
+      - ".verify/runtime.mjs"
+      - "eslint.potetobuild.mjs"
+      - "eslint.config.*"
       - ".github/workflows/**"
+      - ".npmrc"
+      - "package.json"
+      - "package-lock.json"
+      - "pnpm-lock.yaml"
+      - "yarn.lock"
       - "vercel.json"
     action: require_human_review
 `;
@@ -243,36 +262,28 @@ function buildStarterFeatureMap(stack: StackKind): string {
 }
 
 function buildStarterRuntimeScript(): string {
-  return `import fs from "node:fs";
-import path from "node:path";
+  return `import path from "node:path";
+import { createProofRun } from "potetobuild/verify";
 
-const runId = new Date().toISOString().replace(/[:.]/g, "-");
-const runDir = path.resolve(".verify/artifacts", runId);
-fs.mkdirSync(runDir, { recursive: true });
-
-const logPath = path.join(runDir, "runtime.log");
-fs.writeFileSync(logPath, "Replace this starter runtime script with real Playwright/HTTP/CLI checks from .verify/feature-map.md.\\n", "utf8");
-
-const bundle = {
-  version: 1,
-  runId,
-  timestamp: new Date().toISOString(),
-  repoName: path.basename(process.cwd()),
-  overallStatus: "PASS",
-  checks: [
-    {
-      id: "starter-smoke",
-      name: "Starter runtime harness initialized",
-      kind: "runtime",
-      status: "PASS",
-      details: "Artifact log written; extend .verify/runtime.mjs to drive .verify/feature-map.md flows.",
-    },
-  ],
-  artifacts: [{ label: "Runtime log", path: "runtime.log", kind: "log" }],
-};
-
-fs.writeFileSync(path.join(runDir, "proof.json"), JSON.stringify(bundle, null, 2) + "\\n", "utf8");
-console.log("Starter proof bundle written to", runDir);
+const proofRun = createProofRun(path.resolve(".verify/artifacts"), path.basename(process.cwd()));
+proofRun.saveArtifact(
+  "runtime.log",
+  "Starter runtime harness initialized. Replace .verify/runtime.mjs with real Playwright/HTTP/CLI checks for .verify/feature-map.md.\\n",
+  "Runtime log",
+  "log"
+);
+proofRun.addCheck({
+  id: "starter-smoke",
+  name: "Starter runtime harness initialized",
+  kind: "runtime",
+  status: "PASS",
+  details: "Artifact log written; extend .verify/runtime.mjs to drive .verify/feature-map.md flows.",
+});
+const { proofMdPath } = proofRun.finalize({
+  doorsStatus: "TWO_WAY_DOOR",
+  summary: "Starter proof bundle written; extend .verify/runtime.mjs to verify real user flows.",
+});
+console.log("Starter proof bundle written to", proofMdPath);
 `;
 }
 
@@ -290,6 +301,22 @@ function writeFileWithPolicy(
     fs.writeFileSync(absPath, content, "utf8");
   }
   return exists ? "overwritten" : "created";
+}
+
+function isDefaultNpmDummyTest(cmd: string): boolean {
+  return /no test specified/i.test(cmd);
+}
+
+function composeVerifyStaticScript(existingScripts: Record<string, string>): string {
+  const parts: string[] = [];
+  if (existingScripts.typecheck) parts.push("npm run typecheck");
+  if (existingScripts.build) parts.push("npm run build");
+  if (existingScripts.lint) parts.push("npm run lint");
+  parts.push("npm run check:repo", "npm run check:boundaries");
+  if (existingScripts.test && !isDefaultNpmDummyTest(existingScripts.test)) {
+    parts.push("npm test");
+  }
+  return parts.join(" && ");
 }
 
 function cmdInit(args: string[]): number {
@@ -328,22 +355,38 @@ function cmdInit(args: string[]): number {
     { relPath: "CLAUDE.md", content: "@AGENTS.md\n" },
   ];
 
-  if (stack === "nextjs") {
-    const eslintTemplate = fs.readFileSync(
-      path.join(pkgRoot, "templates", "nextjs", "eslint.potetobuild.mjs"),
-      "utf8"
-    );
-    planned.push({ relPath: "eslint.potetobuild.mjs", content: eslintTemplate });
-  } else if (stack === "node") {
-    const eslintTemplate = fs.readFileSync(
-      path.join(pkgRoot, "templates", "node", "eslint.potetobuild.mjs"),
-      "utf8"
-    );
-    planned.push({ relPath: "eslint.potetobuild.mjs", content: eslintTemplate });
+  const notes: string[] = [];
+  const existingEslintConfig = [
+    "eslint.config.mjs",
+    "eslint.config.js",
+    "eslint.config.cjs",
+    "eslint.config.ts",
+    "eslint.config.mts",
+    "eslint.config.cts",
+  ].find((file) => fs.existsSync(path.join(targetDir, file)));
+
+  if (stack === "nextjs" || stack === "node") {
+    if (existingEslintConfig) {
+      notes.push(
+        `Found existing ${existingEslintConfig}; wire createPotetoBuildConfig from 'potetobuild/eslint' directly (skipped eslint.potetobuild.mjs).`
+      );
+    } else {
+      const eslintTemplate = fs.readFileSync(
+        path.join(pkgRoot, "templates", stack, "eslint.potetobuild.mjs"),
+        "utf8"
+      );
+      planned.push({ relPath: "eslint.potetobuild.mjs", content: eslintTemplate });
+    }
   }
 
   const pkgPath = path.join(targetDir, "package.json");
-  let parsedPkg: (Record<string, unknown> & { scripts?: Record<string, string> }) | null = null;
+  let parsedPkg:
+    | (Record<string, unknown> & {
+        scripts?: Record<string, string>;
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      })
+    | null = null;
   let nextScripts: Record<string, string> | null = null;
   let pkgChanged = false;
   if ((stack === "nextjs" || stack === "node") && fs.existsSync(pkgPath)) {
@@ -351,17 +394,33 @@ function cmdInit(args: string[]): number {
     if (!rawPkg || typeof rawPkg !== "object" || Array.isArray(rawPkg)) {
       throw new Error(`Invalid package.json at ${pkgPath}: expected a JSON object.`);
     }
-    parsedPkg = rawPkg as Record<string, unknown> & { scripts?: Record<string, string> };
+    parsedPkg = rawPkg as Record<string, unknown> & {
+      scripts?: Record<string, string>;
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
     if (parsedPkg.scripts !== undefined && (typeof parsedPkg.scripts !== "object" || parsedPkg.scripts === null || Array.isArray(parsedPkg.scripts))) {
       throw new Error(`Invalid package.json at ${pkgPath}: 'scripts' must be an object.`);
     }
+    const deps = parsedPkg.dependencies && typeof parsedPkg.dependencies === "object" ? parsedPkg.dependencies : {};
+    const devDeps =
+      parsedPkg.devDependencies && typeof parsedPkg.devDependencies === "object" ? parsedPkg.devDependencies : {};
+    if (
+      !Object.prototype.hasOwnProperty.call(deps, "potetobuild") &&
+      !Object.prototype.hasOwnProperty.call(devDeps, "potetobuild")
+    ) {
+      notes.push(
+        "potetobuild is not listed in package.json dependencies or devDependencies; install it as a git or local devDependency (e.g. `npm install -D github:0xTropics/potetobuild`) so scripts and CI resolve."
+      );
+    }
+
     const existingScripts = parsedPkg.scripts ?? {};
     const desiredScripts: Record<string, string> = {
       "check:doors": "potetobuild check-doors",
       "check:boundaries": "potetobuild check-boundaries .",
       "check:repo": "potetobuild check-repo .",
       "verify:runtime": "node .verify/runtime.mjs",
-      "verify:static": "npm run check:repo && npm run check:boundaries",
+      "verify:static": composeVerifyStaticScript(existingScripts),
     };
 
     nextScripts = { ...existingScripts };
@@ -379,6 +438,42 @@ function cmdInit(args: string[]): number {
       status: writeFileWithPolicy(path.join(targetDir, entry.relPath), entry.content, { dryRun, force }),
     }));
 
+  const gitignorePath = path.join(targetDir, ".gitignore");
+  const artifactIgnoreEntry = ".verify/artifacts/";
+  if (!fs.existsSync(gitignorePath)) {
+    if (!dryRun) {
+      fs.writeFileSync(gitignorePath, `${artifactIgnoreEntry}\n`, "utf8");
+    }
+    results.push({ file: ".gitignore", status: "created" });
+  } else {
+    const existingGitignore = fs.readFileSync(gitignorePath, "utf8");
+    const lines = existingGitignore.split(/\r?\n/).map((line) => line.trim());
+    const alreadyIgnored = lines.some(
+      (line) =>
+        line === ".verify/artifacts/" ||
+        line === ".verify/artifacts" ||
+        line === ".verify/artifacts/**" ||
+        line === ".verify/artifacts/*" ||
+        line === "/.verify/artifacts/" ||
+        line === "/.verify/artifacts" ||
+        line === "/.verify/artifacts/**" ||
+        line === "/.verify/artifacts/*" ||
+        line === ".verify/" ||
+        line === ".verify" ||
+        line === "/.verify/" ||
+        line === "/.verify"
+    );
+    if (alreadyIgnored) {
+      results.push({ file: ".gitignore", status: "skipped" });
+    } else {
+      if (!dryRun) {
+        const suffix = existingGitignore.length === 0 || existingGitignore.endsWith("\n") ? "" : "\n";
+        fs.writeFileSync(gitignorePath, `${existingGitignore}${suffix}${artifactIgnoreEntry}\n`, "utf8");
+      }
+      results.push({ file: ".gitignore", status: dryRun ? "would-update" : "updated" });
+    }
+  }
+
   if (parsedPkg && nextScripts) {
     if (pkgChanged) {
       if (!dryRun) {
@@ -392,11 +487,16 @@ function cmdInit(args: string[]): number {
   }
 
   if (jsonOut) {
-    console.log(JSON.stringify({ targetDir, stack, dryRun, files: results }, null, 2));
+    console.log(
+      JSON.stringify({ targetDir, stack, dryRun, files: results, ...(notes.length > 0 ? { notes } : {}) }, null, 2)
+    );
   } else {
     console.log(`potetobuild init (${stack})${dryRun ? " [dry-run]" : ""} in ${targetDir}`);
     for (const r of results) {
-      console.log(`  ${r.status.padEnd(11)} ${r.file}`);
+      console.log(`  ${r.status.padEnd(13)} ${r.file}`);
+    }
+    for (const note of notes) {
+      console.log(`  note: ${note}`);
     }
   }
   return 0;
@@ -441,38 +541,72 @@ function parsePorcelainZ(buf: Buffer): string[] {
   return paths;
 }
 
+function resolveDefaultBaseRef(cwd: string): string | undefined {
+  const headCheck = runGitText(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (!headCheck.ok) return undefined;
+
+  const branchRes = runGitText(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const currentBranch = branchRes.ok ? branchRes.stdout.trim() : "";
+
+  const candidates: string[] = [];
+  const originHead = runGitText(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+  if (originHead.ok && originHead.stdout.trim()) {
+    candidates.push(originHead.stdout.trim());
+  }
+  candidates.push("origin/main", "origin/master", "main", "master");
+
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    if (seen.has(cand)) continue;
+    seen.add(cand);
+    if (cand === currentBranch) continue;
+    const valid = runGitText(cwd, ["rev-parse", "--verify", "--quiet", `${cand}^{commit}`]);
+    if (!valid.ok) continue;
+    const mb = runGitText(cwd, ["merge-base", cand, "HEAD"]);
+    if (mb.ok && mb.stdout.trim().length > 0) {
+      return cand;
+    }
+  }
+  return undefined;
+}
+
 function resolveChangedFilesAndDiffs(
   cwd: string,
   baseRef: string | undefined,
   explicitFilesCsv: string | undefined
-): { files: string[]; diffByFile: Record<string, DiffInput> } {
+): { files: string[]; diffByFile: Record<string, DiffInput>; baseRefUsed?: string } {
   const diffByFile: Record<string, DiffInput> = {};
   let files: string[];
 
   const insideGit = runGitText(cwd, ["rev-parse", "--is-inside-work-tree"]);
   const inGitRepo = insideGit.ok && insideGit.stdout.trim() === "true";
 
+  const resolvedBaseRef =
+    explicitFilesCsv === undefined && inGitRepo ? (baseRef ?? resolveDefaultBaseRef(cwd)) : baseRef;
+
   if (explicitFilesCsv !== undefined) {
     files = explicitFilesCsv
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    if (baseRef && !inGitRepo) {
-      throw new Error(`--base '${baseRef}' requires a git working tree.`);
+    if (resolvedBaseRef && !inGitRepo) {
+      throw new Error(`--base '${resolvedBaseRef}' requires a git working tree.`);
     }
   } else {
     if (!inGitRepo) {
       throw new Error(`'${cwd}' is not a git working tree. Pass --files explicitly or run inside a git repository.`);
     }
     const collected = new Set<string>();
-    if (baseRef) {
-      const verifyBase = runGitText(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]);
+    if (resolvedBaseRef) {
+      const verifyBase = runGitText(cwd, ["rev-parse", "--verify", "--quiet", `${resolvedBaseRef}^{commit}`]);
       if (!verifyBase.ok) {
-        throw new Error(`Invalid or unavailable git base ref '${baseRef}'.`);
+        throw new Error(`Invalid or unavailable git base ref '${resolvedBaseRef}'.`);
       }
-      const committedBuf = execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", `${baseRef}...HEAD`], {
-        cwd,
-      });
+      const committedBuf = execFileSync(
+        "git",
+        ["diff", "--no-renames", "--name-only", "-z", `${resolvedBaseRef}...HEAD`],
+        { cwd }
+      );
       for (const f of committedBuf.toString("utf8").split("\0")) {
         if (f) collected.add(f);
       }
@@ -487,24 +621,31 @@ function resolveChangedFilesAndDiffs(
   }
 
   const hasHead = inGitRepo && runGitText(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok;
-  if (explicitFilesCsv !== undefined && baseRef) {
-    const verifyBase = runGitText(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]);
+  if (explicitFilesCsv !== undefined && resolvedBaseRef) {
+    const verifyBase = runGitText(cwd, ["rev-parse", "--verify", "--quiet", `${resolvedBaseRef}^{commit}`]);
     if (!verifyBase.ok) {
-      throw new Error(`Invalid or unavailable git base ref '${baseRef}'.`);
+      throw new Error(`Invalid or unavailable git base ref '${resolvedBaseRef}'.`);
     }
   }
 
+  let diffAnchor: string | undefined;
+  if (inGitRepo && resolvedBaseRef) {
+    const mb = hasHead ? runGitText(cwd, ["merge-base", resolvedBaseRef, "HEAD"]) : { ok: false, stdout: "" };
+    diffAnchor = mb.ok && mb.stdout.trim() ? mb.stdout.trim() : resolvedBaseRef;
+  } else if (inGitRepo && hasHead) {
+    diffAnchor = "HEAD";
+  }
+
   for (const file of files) {
-    if (inGitRepo && (baseRef || hasHead)) {
-      const targetRef = baseRef ?? "HEAD";
-      const diffRes = runGitText(cwd, ["diff", "--no-renames", "--unified=0", targetRef, "--", file]);
+    if (diffAnchor) {
+      const diffRes = runGitText(cwd, ["diff", "--no-renames", "--unified=3", diffAnchor, "--", file]);
       if (diffRes.ok && diffRes.stdout.trim().length > 0) {
         diffByFile[file] = { kind: "diff", content: diffRes.stdout };
         continue;
       }
     }
     if (inGitRepo) {
-      const cachedRes = runGitText(cwd, ["diff", "--no-renames", "--cached", "--unified=0", "--", file]);
+      const cachedRes = runGitText(cwd, ["diff", "--no-renames", "--cached", "--unified=3", "--", file]);
       if (cachedRes.ok && cachedRes.stdout.trim().length > 0) {
         diffByFile[file] = { kind: "diff", content: cachedRes.stdout };
         continue;
@@ -516,7 +657,11 @@ function resolveChangedFilesAndDiffs(
     }
   }
 
-  return { files, diffByFile };
+  return {
+    files,
+    diffByFile,
+    ...(resolvedBaseRef ? { baseRefUsed: resolvedBaseRef } : {}),
+  };
 }
 
 function cmdCheckDoors(args: string[]): number {
@@ -537,13 +682,18 @@ function cmdCheckDoors(args: string[]): number {
   }
 
   const config = parseOneWayDoorsConfig(fs.readFileSync(configPath, "utf8"));
-  const { files, diffByFile } = resolveChangedFilesAndDiffs(cwd, flags.values.base, flags.values.files);
+  const { files, diffByFile, baseRefUsed } = resolveChangedFilesAndDiffs(
+    cwd,
+    flags.values.base,
+    flags.values.files
+  );
   const result = evaluateOneWayDoors(config, files, diffByFile);
 
   if (jsonOut) {
-    console.log(JSON.stringify(result, null, 2));
+    console.log(JSON.stringify({ ...result, ...(baseRefUsed ? { baseRef: baseRefUsed } : {}) }, null, 2));
   } else {
-    console.log(`Door classification: ${result.classification} (checked ${result.checkedFiles} files)`);
+    const baseNote = baseRefUsed ? `, base: ${baseRefUsed}` : "";
+    console.log(`Door classification: ${result.classification} (checked ${result.checkedFiles} files${baseNote})`);
     for (const m of result.matches) {
       console.log(`  [${m.ruleId}] ${m.file} (${m.matchedBy}): ${m.description}`);
     }
@@ -563,6 +713,7 @@ function cmdCheckBoundaries(args: string[]): number {
   const dir = path.resolve(flags.positional[0] ?? ".");
   const configPath = path.resolve(dir, flags.values.config ?? ".verify/boundaries.json");
   const jsonOut = flags.booleans.has("json");
+  const strictUnused = flags.booleans.has("strict-unused");
 
   if (!fs.existsSync(configPath)) {
     console.error(`Missing boundaries config at ${configPath}`);
@@ -570,20 +721,31 @@ function cmdCheckBoundaries(args: string[]): number {
   }
 
   const config = parseBoundariesConfig(fs.readFileSync(configPath, "utf8"));
-  const violations = checkBoundariesInDir(dir, config);
+  const report = checkBoundariesWithReport(dir, config);
+  const failed = report.violations.length > 0 || (strictUnused && report.warnings.length > 0);
 
   if (jsonOut) {
-    console.log(JSON.stringify({ valid: violations.length === 0, violations }, null, 2));
-  } else if (violations.length === 0) {
-    console.log(`Boundaries check passed (${config.rules.length} rules).`);
+    console.log(JSON.stringify({ valid: !failed, ...report }, null, 2));
   } else {
-    console.error(`Found ${violations.length} boundary violation(s):`);
-    for (const v of violations) {
-      console.error(`  ${v.file}:${v.line} [${v.ruleId}] ${v.message} ('${v.specifier}' -> '${v.resolvedTarget}')`);
+    for (const w of report.warnings) {
+      console.warn(`Warning: ${w}`);
+    }
+    if (report.violations.length === 0 && !(strictUnused && report.warnings.length > 0)) {
+      console.log(`Boundaries check passed (${config.rules.length} rules, ${report.checkedFiles} files).`);
+    } else {
+      if (report.violations.length > 0) {
+        console.error(`Found ${report.violations.length} boundary violation(s):`);
+        for (const v of report.violations) {
+          console.error(`  ${v.file}:${v.line} [${v.ruleId}] ${v.message} ('${v.specifier}' -> '${v.resolvedTarget}')`);
+        }
+      }
+      if (strictUnused && report.warnings.length > 0) {
+        console.error("Boundaries check failed (--strict-unused): one or more rules matched 0 files.");
+      }
     }
   }
 
-  return violations.length === 0 ? 0 : 1;
+  return failed ? 1 : 0;
 }
 
 function cmdCheckRepo(args: string[]): number {

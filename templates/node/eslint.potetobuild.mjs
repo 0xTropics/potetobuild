@@ -12,7 +12,7 @@ export default [
     files: ["src/**/*.ts", "tests/**/*.ts"],
     banTimers: true,
     banUseEffect: false,
-    allowTimersInFiles: ["src/verify/**"],
+    allowTimersInFiles: [".verify/**"],
     strictComments: false,
   }),
 ];

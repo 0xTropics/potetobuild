@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.js";
 
 const tempDirs: string[] = [];
@@ -157,5 +157,284 @@ describe("potetobuild CLI", () => {
     expect(doorsRes.status).toBe(2);
     const parsed = JSON.parse(doorsRes.stdout) as { classification: string };
     expect(parsed.classification).toBe("HUMAN_REVIEW_REQUIRED");
+  });
+
+  it("init composes verify:static, skips eslint.potetobuild.mjs when eslint.config.mjs exists, and starter runtime creates latest Proof Bundle", () => {
+    const nextRepo = makeTempDir("pb-init-next-");
+    fs.writeFileSync(path.join(nextRepo, "next.config.ts"), "export default {};\n");
+    fs.writeFileSync(path.join(nextRepo, "eslint.config.mjs"), "export default [];\n");
+    fs.writeFileSync(
+      path.join(nextRepo, "package.json"),
+      JSON.stringify({
+        name: "next-app",
+        scripts: {
+          typecheck: "tsc --noEmit",
+          build: "next build",
+          lint: "eslint .",
+          test: "vitest run",
+        },
+      })
+    );
+
+    expect(runCli(["init", nextRepo, "--stack", "nextjs"])).toBe(0);
+    expect(fs.existsSync(path.join(nextRepo, "eslint.potetobuild.mjs"))).toBe(false);
+
+    const nextPkg = JSON.parse(fs.readFileSync(path.join(nextRepo, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(nextPkg.scripts["verify:static"]).toBe(
+      "npm run typecheck && npm run build && npm run lint && npm run check:repo && npm run check:boundaries && npm test"
+    );
+
+    const nmDir = path.join(nextRepo, "node_modules");
+    fs.mkdirSync(nmDir, { recursive: true });
+    fs.symlinkSync(path.resolve(import.meta.dirname, ".."), path.join(nmDir, "potetobuild"));
+
+    const starterRun = spawnSync(process.execPath, [path.join(nextRepo, ".verify", "runtime.mjs")], {
+      cwd: nextRepo,
+      encoding: "utf8",
+    });
+    expect(starterRun.status).toBe(0);
+    expect(fs.existsSync(path.join(nextRepo, ".verify", "artifacts", "latest", "proof.json"))).toBe(true);
+    expect(runCli(["proof-summary", "--run-dir", path.join(nextRepo, ".verify", "artifacts", "latest")])).toBe(0);
+
+    const dummyTestRepo = makeTempDir("pb-init-dummy-");
+    fs.writeFileSync(
+      path.join(dummyTestRepo, "package.json"),
+      JSON.stringify({
+        name: "dummy-node",
+        scripts: {
+          test: 'echo "Error: no test specified" && exit 1',
+        },
+      })
+    );
+    expect(runCli(["init", dummyTestRepo, "--stack", "node"])).toBe(0);
+    const dummyPkg = JSON.parse(fs.readFileSync(path.join(dummyTestRepo, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(dummyPkg.scripts["verify:static"]).toBe("npm run check:repo && npm run check:boundaries");
+  });
+
+  it("check-doors auto-detects base branch commits without --base and check-boundaries flags unused rules with --strict-unused", () => {
+    const gitRepo = makeTempDir("pb-autobase-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: gitRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: gitRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepo });
+    runCli(["init", gitRepo, "--stack", "nextjs"]);
+    fs.mkdirSync(path.join(gitRepo, "src", "client"), { recursive: true });
+    fs.writeFileSync(path.join(gitRepo, "src", "client", "home.ts"), "export const h = 1;\n");
+    execFileSync("git", ["add", "-A"], { cwd: gitRepo });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: gitRepo });
+
+    expect(runCli(["check-doors", "--cwd", gitRepo])).toBe(0);
+
+    execFileSync("git", ["checkout", "-b", "feat/drop-migration"], { cwd: gitRepo });
+    fs.mkdirSync(path.join(gitRepo, "supabase", "migrations"), { recursive: true });
+    fs.writeFileSync(path.join(gitRepo, "supabase", "migrations", "002_drop.sql"), "DROP TABLE t;\n");
+    execFileSync("git", ["add", "-A"], { cwd: gitRepo });
+    execFileSync("git", ["commit", "-m", "committed migration"], { cwd: gitRepo });
+
+    const capturedLogs: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      capturedLogs.push(String(msg));
+    });
+    let autoBaseCode = -1;
+    try {
+      autoBaseCode = runCli(["check-doors", "--cwd", gitRepo, "--json"]);
+    } finally {
+      logSpy.mockRestore();
+    }
+    expect(autoBaseCode).toBe(2);
+    const autoBaseJson = JSON.parse(capturedLogs.join("\n")) as { classification: string; baseRef?: string };
+    expect(autoBaseJson.classification).toBe("HUMAN_REVIEW_REQUIRED");
+    expect(autoBaseJson.baseRef).toBe("main");
+
+    const deadRuleRepo = makeTempDir("pb-strict-unused-");
+    fs.mkdirSync(path.join(deadRuleRepo, "src", "client"), { recursive: true });
+    fs.mkdirSync(path.join(deadRuleRepo, ".verify"), { recursive: true });
+    fs.writeFileSync(path.join(deadRuleRepo, "src", "client", "a.ts"), "export const a = 1;\n");
+    fs.writeFileSync(
+      path.join(deadRuleRepo, ".verify", "boundaries.json"),
+      JSON.stringify({
+        version: 1,
+        include: ["src/**/*.ts"],
+        rules: [
+          {
+            id: "dead-rule",
+            from: "src/app/(missing)/**",
+            disallow: ["src/server/**"],
+            message: "Dead rule",
+          },
+        ],
+      })
+    );
+
+    const warnLogs: string[] = [];
+    const warnSpy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      warnLogs.push(String(msg));
+    });
+    let warnCode = -1;
+    try {
+      warnCode = runCli(["check-boundaries", deadRuleRepo, "--json"]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+    expect(warnCode).toBe(0);
+    const warnJson = JSON.parse(warnLogs.join("\n")) as { warnings: string[]; ruleStats: Array<{ matchedFiles: number }> };
+    expect(warnJson.warnings.length).toBe(1);
+    expect(warnJson.ruleStats[0]?.matchedFiles).toBe(0);
+
+    expect(runCli(["check-boundaries", deadRuleRepo, "--strict-unused"])).toBe(1);
+
+    const ciTemplate = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../templates/github/potetobuild-ci.yml"),
+      "utf8"
+    );
+    expect(ciTemplate).toContain("# Prerequisite: install potetobuild as a git or local devDependency in this repo");
+    expect(ciTemplate).toContain("permissions:");
+    expect(ciTemplate).toContain("contents: read");
+    expect(ciTemplate).toContain("$RUNNER_TEMP/doors.json");
+    expect(ciTemplate).toContain("BASE_REF: ${{ github.base_ref }}");
+    expect(ciTemplate).toContain('origin/${BASE_REF}:.verify/one-way-doors.yml');
+    expect(ciTemplate).toContain("node node_modules/potetobuild/dist/cli/index.js check-doors");
+    expect(ciTemplate).toContain(
+      'git diff --quiet "origin/${BASE_REF}...HEAD" -- package.json package-lock.json pnpm-lock.yaml yarn.lock .npmrc .github/workflows/potetobuild-ci.yml'
+    );
+    const guardIdx = ciTemplate.indexOf("Guard dependency and CI one-way doors");
+    const npmCiIdx = ciTemplate.indexOf("- run: npm ci");
+    const classifyIdx = ciTemplate.indexOf("Classify one-way doors");
+    const verifyStaticIdx = ciTemplate.indexOf("- run: npm run verify:static");
+    expect(guardIdx).toBeGreaterThan(-1);
+    expect(guardIdx).toBeLessThan(npmCiIdx);
+    expect(npmCiIdx).toBeLessThan(classifyIdx);
+    expect(classifyIdx).toBeLessThan(verifyStaticIdx);
+  });
+
+  it("handles .gitignore creation/appending, install notes, eslint.config.cts, and clean starter doors", () => {
+    const repoWithGitignore = makeTempDir("pb-gitignore-");
+    fs.writeFileSync(path.join(repoWithGitignore, ".gitignore"), "node_modules\n.next");
+    fs.writeFileSync(path.join(repoWithGitignore, "eslint.config.cts"), "module.exports = [];\n");
+    fs.writeFileSync(
+      path.join(repoWithGitignore, "package.json"),
+      JSON.stringify({ name: "cts-app", scripts: {} })
+    );
+
+    const dryLogs: string[] = [];
+    const drySpy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      dryLogs.push(String(msg));
+    });
+    try {
+      expect(runCli(["init", repoWithGitignore, "--stack", "nextjs", "--dry-run", "--json"])).toBe(0);
+    } finally {
+      drySpy.mockRestore();
+    }
+    const dryJson = JSON.parse(dryLogs.join("\n")) as {
+      files: Array<{ file: string; status: string }>;
+      notes?: string[];
+    };
+    expect(dryJson.files.find((f) => f.file === ".gitignore")?.status).toBe("would-update");
+    expect(fs.readFileSync(path.join(repoWithGitignore, ".gitignore"), "utf8")).toBe("node_modules\n.next");
+    expect(dryJson.notes?.some((n) => n.includes("eslint.config.cts"))).toBe(true);
+    expect(dryJson.notes?.some((n) => n.includes("github:0xTropics/potetobuild"))).toBe(true);
+    expect(dryJson.notes?.some((n) => /`npm install -D potetobuild`/.test(n))).toBe(false);
+
+    expect(runCli(["init", repoWithGitignore, "--stack", "nextjs"])).toBe(0);
+    expect(fs.existsSync(path.join(repoWithGitignore, "eslint.potetobuild.mjs"))).toBe(false);
+    expect(fs.readFileSync(path.join(repoWithGitignore, ".gitignore"), "utf8")).toBe(
+      "node_modules\n.next\n.verify/artifacts/\n"
+    );
+
+    const secondLogs: string[] = [];
+    const secondSpy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      secondLogs.push(String(msg));
+    });
+    try {
+      expect(runCli(["init", repoWithGitignore, "--stack", "nextjs", "--json"])).toBe(0);
+    } finally {
+      secondSpy.mockRestore();
+    }
+    const secondJson = JSON.parse(secondLogs.join("\n")) as { files: Array<{ file: string; status: string }> };
+    expect(secondJson.files.find((f) => f.file === ".gitignore")?.status).toBe("skipped");
+
+    const globGitignoreRepo = makeTempDir("pb-gitignore-glob-");
+    fs.writeFileSync(path.join(globGitignoreRepo, ".gitignore"), ".verify/artifacts/**\n");
+    const globLogs: string[] = [];
+    const globSpy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      globLogs.push(String(msg));
+    });
+    try {
+      expect(runCli(["init", globGitignoreRepo, "--stack", "generic", "--json"])).toBe(0);
+    } finally {
+      globSpy.mockRestore();
+    }
+    const globJson = JSON.parse(globLogs.join("\n")) as { files: Array<{ file: string; status: string }> };
+    expect(globJson.files.find((f) => f.file === ".gitignore")?.status).toBe("skipped");
+    expect(fs.readFileSync(path.join(globGitignoreRepo, ".gitignore"), "utf8")).toBe(".verify/artifacts/**\n");
+
+    const installedGitRepo = makeTempDir("pb-starter-clean-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: installedGitRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: installedGitRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: installedGitRepo });
+    fs.writeFileSync(
+      path.join(installedGitRepo, "package.json"),
+      JSON.stringify({ name: "installed-app", devDependencies: { potetobuild: "0.1.0" }, scripts: {} })
+    );
+
+    const initLogs: string[] = [];
+    const initSpy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      initLogs.push(String(msg));
+    });
+    try {
+      expect(runCli(["init", installedGitRepo, "--stack", "nextjs", "--json"])).toBe(0);
+    } finally {
+      initSpy.mockRestore();
+    }
+    const initJson = JSON.parse(initLogs.join("\n")) as { notes?: string[] };
+    expect((initJson.notes ?? []).some((n) => n.includes("github:0xTropics/potetobuild"))).toBe(false);
+
+    fs.mkdirSync(path.join(installedGitRepo, "src", "components"), { recursive: true });
+    fs.writeFileSync(
+      path.join(installedGitRepo, "src", "components", "Table.tsx"),
+      `export function Table() { return <div className="truncate table w-full">Ok</div>; }\n`
+    );
+    execFileSync("git", ["add", "-A"], { cwd: installedGitRepo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: installedGitRepo });
+
+    const nmDir = path.join(installedGitRepo, "node_modules");
+    fs.mkdirSync(nmDir, { recursive: true });
+    fs.symlinkSync(path.resolve(import.meta.dirname, ".."), path.join(nmDir, "potetobuild"));
+    const runtimeRun = spawnSync(process.execPath, [path.join(installedGitRepo, ".verify", "runtime.mjs")], {
+      cwd: installedGitRepo,
+      encoding: "utf8",
+    });
+    expect(runtimeRun.status).toBe(0);
+
+    fs.writeFileSync(
+      path.join(installedGitRepo, "src", "components", "Table.tsx"),
+      `export function Table() { return <div className="truncate table w-full text-sm">Updated</div>; }\n`
+    );
+    expect(runCli(["check-doors", "--cwd", installedGitRepo])).toBe(0);
+
+    fs.mkdirSync(path.join(installedGitRepo, "src", "db"), { recursive: true });
+    fs.writeFileSync(
+      path.join(installedGitRepo, "src", "db", "reset.ts"),
+      `export const q = "DROP TABLE users;";\n`
+    );
+    expect(runCli(["check-doors", "--cwd", installedGitRepo])).toBe(2);
+    fs.rmSync(path.join(installedGitRepo, "src", "db", "reset.ts"));
+
+    fs.writeFileSync(
+      path.join(installedGitRepo, "src", "db", "lower.ts"),
+      `export const q = "drop table users";\n`
+    );
+    expect(runCli(["check-doors", "--cwd", installedGitRepo])).toBe(2);
+    fs.rmSync(path.join(installedGitRepo, "src", "db", "lower.ts"));
+
+    fs.mkdirSync(path.join(installedGitRepo, "app", "api", "cleanup"), { recursive: true });
+    fs.writeFileSync(
+      path.join(installedGitRepo, "app", "api", "cleanup", "route.mts"),
+      "export function drop(t: string) { return `DROP TABLE ${t}`; }\n"
+    );
+    expect(runCli(["check-doors", "--cwd", installedGitRepo])).toBe(2);
   });
 });

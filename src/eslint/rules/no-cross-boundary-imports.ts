@@ -4,6 +4,7 @@ import type { Rule } from "eslint";
 import {
   type BoundaryRule,
   type ExtractedImport,
+  type FileDirective,
   type TsconfigPathAliases,
   evaluateFileImportsAgainstRules,
   loadTsconfigPathAliases,
@@ -139,6 +140,24 @@ function resolveImporterRelPath(filename: string, rootDir: string): string | nul
   return filename.replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
+function detectEstreeDirective(programBody: unknown): FileDirective | null {
+  if (!Array.isArray(programBody)) return null;
+  for (const stmt of programBody) {
+    if (!stmt || typeof stmt !== "object") break;
+    const node = stmt as {
+      type?: string;
+      directive?: unknown;
+    };
+    if (node.type !== "ExpressionStatement" || typeof node.directive !== "string") {
+      break;
+    }
+    if (node.directive === "use client" || node.directive === "use server") {
+      return node.directive;
+    }
+  }
+  return null;
+}
+
 export const noCrossBoundaryImportsRule: Rule.RuleModule = {
   meta: {
     type: "problem",
@@ -170,6 +189,7 @@ export const noCrossBoundaryImportsRule: Rule.RuleModule = {
       return {};
     }
     const aliases = loadAliasesCached(rootDir);
+    const fileDirective = detectEstreeDirective((context.sourceCode.ast as { body?: unknown[] }).body);
 
     function checkSpecifier(
       node: Rule.Node,
@@ -183,7 +203,8 @@ export const noCrossBoundaryImportsRule: Rule.RuleModule = {
         [{ specifier, line, isTypeOnly, kind }],
         rules,
         rootDir,
-        aliases
+        aliases,
+        fileDirective
       );
       for (const v of violations) {
         context.report({

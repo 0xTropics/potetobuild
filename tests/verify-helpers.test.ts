@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -200,5 +202,72 @@ console.log("PARENT_STARTED:" + child.pid);
       })
     ).toThrow(/symlinked log/i);
     expect(fs.existsSync(outsideLog)).toBe(false);
+  });
+
+  it("fails fast in waitForHttpReady against a hanging non-refusing TCP server when managed process exits and leaks no exit listeners", async () => {
+    const dir = makeTempDir();
+    const sockets = new Set<net.Socket>();
+    const hangingServer = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => hangingServer.listen(0, "127.0.0.1", () => resolve()));
+
+    try {
+      const addr = hangingServer.address() as net.AddressInfo;
+      const logFile = path.join(dir, "crash.log");
+      const proc = startManagedProcess(
+        process.execPath,
+        ["-e", "setTimeout(() => { console.error('boom'); process.exit(23); }, 150);"],
+        { cwd: dir, logFile }
+      );
+
+      const start = Date.now();
+      await expect(
+        waitForHttpReady(`http://127.0.0.1:${addr.port}`, {
+          timeoutMs: 10000,
+          intervalMs: 250,
+          process: proc,
+        })
+      ).rejects.toThrow(/exited.*23/i);
+      expect(Date.now() - start).toBeLessThan(2000);
+      expect(proc.child.listenerCount("exit")).toBe(0);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => hangingServer.close(() => resolve()));
+    }
+
+    let requestCount = 0;
+    const flakyServer = http.createServer((_req, res) => {
+      requestCount++;
+      if (requestCount < 3) {
+        res.writeHead(503);
+        res.end("not ready");
+        return;
+      }
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => flakyServer.listen(0, "127.0.0.1", () => resolve()));
+
+    const liveProc = startManagedProcess(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+      cwd: dir,
+      logFile: path.join(dir, "live.log"),
+    });
+    try {
+      const addr = flakyServer.address() as net.AddressInfo;
+      const initialListeners = liveProc.child.listenerCount("exit");
+      await waitForHttpReady(`http://127.0.0.1:${addr.port}`, {
+        timeoutMs: 5000,
+        intervalMs: 30,
+        process: liveProc,
+      });
+      expect(requestCount).toBe(3);
+      expect(liveProc.child.listenerCount("exit")).toBe(initialListeners);
+    } finally {
+      await stopManagedProcess(liveProc, 1000);
+      await new Promise<void>((resolve) => flakyServer.close(() => resolve()));
+    }
+    expect(liveProc.child.listenerCount("exit")).toBe(0);
   });
 });

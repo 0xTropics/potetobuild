@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { parseBoundariesConfig } from "./boundaries.js";
+import { collectBoundaryFiles, parseBoundariesConfig } from "./boundaries.js";
+import { findUnjustifiedSuppressions } from "./comments.js";
 import { parseOneWayDoorsConfig } from "./doors.js";
 import { parseAndValidateFeatureMap } from "./feature-map.js";
 import { validateSkillMarkdown } from "./skills.js";
@@ -29,7 +30,8 @@ export function checkRepoStructure(rootDir: string): RepoCheckResult {
     errors.push("Missing AGENTS.md at repo root.");
   } else {
     const content = fs.readFileSync(agentsPath, "utf8");
-    const lineCount = content.split(/\r?\n/).length;
+    const normalized = content.replace(/\r?\n$/, "");
+    const lineCount = normalized.length === 0 ? 0 : normalized.split(/\r?\n/).length;
     if (content.trim().length === 0) {
       errors.push("AGENTS.md must not be empty.");
     } else if (lineCount > MAX_AGENTS_MD_LINES) {
@@ -64,7 +66,16 @@ export function checkRepoStructure(rootDir: string): RepoCheckResult {
   if (fs.existsSync(boundariesPath)) {
     checked.push(".verify/boundaries.json");
     try {
-      parseBoundariesConfig(fs.readFileSync(boundariesPath, "utf8"));
+      const boundariesConfig = parseBoundariesConfig(fs.readFileSync(boundariesPath, "utf8"));
+      const boundaryFiles = collectBoundaryFiles(absRoot, boundariesConfig);
+      for (const relFile of boundaryFiles) {
+        if (!/\.[cm]?[jt]sx?$/i.test(relFile)) continue;
+        const content = fs.readFileSync(path.join(absRoot, relFile), "utf8");
+        const violations = findUnjustifiedSuppressions(content, relFile, { selfSuppressingOnly: true });
+        for (const v of violations) {
+          errors.push(`${relFile}:${v.line}:${v.column}: ${v.message}`);
+        }
+      }
     } catch (err) {
       errors.push(`.verify/boundaries.json: ${err instanceof Error ? err.message : String(err)}`);
     }

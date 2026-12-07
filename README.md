@@ -41,7 +41,7 @@ node <path-to-potetobuild>/dist/cli/index.js install-skills --target all
 npm run verify
 ```
 
-This runs static checks (`typecheck`, `build`, `lint`, `check:repo`, `check:boundaries`, `vitest`) followed by `scripts/verify-runtime.mjs`, which scaffolds a temporary Next.js-style fixture app and executes 6 red-to-green mutation proofs including real headless Chromium checks and a persisted Proof Bundle at `.verify/artifacts/latest/proof.md`.
+This runs static checks (`typecheck`, `build`, `lint`, `check:repo`, `check:boundaries`, `vitest`) followed by `scripts/verify-runtime.mjs`, which scaffolds a temporary Next.js-style fixture app and executes 7 red-to-green mutation proofs including real headless Chromium checks and a persisted Proof Bundle at `.verify/artifacts/latest/proof.md`.
 
 Note: `.verify/artifacts/` is gitignored so binary screenshots and server logs do not bloat git history. Paste `proof.md` into your PR description and attach key screenshots or upload `.verify/artifacts/` as a CI workflow artifact.
 

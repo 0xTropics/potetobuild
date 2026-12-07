@@ -89,4 +89,166 @@ rules:
 `)
     ).toThrow(/regex/i);
   });
+
+  it("matches Next.js route-group paths, multi-line hunk overlaps, raw files, and caseSensitive rules", () => {
+    const nextConfig = parseOneWayDoorsConfig(`
+version: 1
+rules:
+  - id: auth-route-group
+    description: Auth route group changes require review
+    paths:
+      - "src/app/(auth)/[slug]/**"
+    action: require_human_review
+  - id: exercise-deletes
+    description: Direct exercise deletes require review
+    paths:
+      - "src/**/*.ts"
+    contentPatterns:
+      - "\\\\.from\\\\(\\"exercises\\"\\\\)[\\\\s\\\\S]*?\\\\.delete\\\\("
+    action: require_human_review
+  - id: truncate-sql
+    description: Destructive SQL requires review
+    paths:
+      - "**/*.sql"
+      - "src/**/*.tsx"
+    contentPatterns:
+      - "(?<![\\\\w-])DROP\\\\s+TABLE(?![\\\\w-])"
+      - "(?<![\\\\w-])TRUNCATE\\\\s+TABLE(?![\\\\w-])"
+    action: require_human_review
+  - id: uppercase-only
+    description: Exact uppercase sentinel check
+    paths:
+      - "ops/**/*.sql"
+    contentPatterns:
+      - "FORCE_RESET"
+    caseSensitive: true
+    action: require_human_review
+`);
+
+    expect(evaluateOneWayDoors(nextConfig, ["src/app/(auth)/[slug]/page.tsx"]).matches[0]?.ruleId).toBe(
+      "auth-route-group"
+    );
+
+    const multiLineHunkDiff = {
+      "src/server/exercises.ts": [
+        "--- a/src/server/exercises.ts",
+        "+++ b/src/server/exercises.ts",
+        "@@ -10,2 +10,3 @@",
+        ' await supabase',
+        '   .from("exercises")',
+        '+  .delete()',
+        '   .eq("id", id);',
+      ].join("\n"),
+    };
+    const multiRes = evaluateOneWayDoors(nextConfig, ["src/server/exercises.ts"], multiLineHunkDiff);
+    expect(multiRes.classification).toBe("HUMAN_REVIEW_REQUIRED");
+    expect(multiRes.matches[0]?.ruleId).toBe("exercise-deletes");
+
+    const tailwindDiff = {
+      "src/components/Table.tsx": [
+        "--- a/src/components/Table.tsx",
+        "+++ b/src/components/Table.tsx",
+        "@@ -1,1 +1,2 @@",
+        " export function Row() {",
+        '+  return <div className="truncate table-cell">Hi</div>;',
+        " }",
+      ].join("\n"),
+    };
+    expect(evaluateOneWayDoors(nextConfig, ["src/components/Table.tsx"], tailwindDiff).classification).toBe(
+      "TWO_WAY_DOOR"
+    );
+
+    const rawMultiLine = evaluateOneWayDoors(nextConfig, ["src/server/new.ts"], {
+      "src/server/new.ts": {
+        kind: "raw",
+        content: 'supabase\n  .from("exercises")\n  .delete()\n',
+      },
+    });
+    expect(rawMultiLine.classification).toBe("HUMAN_REVIEW_REQUIRED");
+    expect(rawMultiLine.matches[0]?.ruleId).toBe("exercise-deletes");
+
+    expect(
+      evaluateOneWayDoors(nextConfig, ["ops/clean.sql"], {
+        "ops/clean.sql": { kind: "raw", content: "-- force_reset only lowercase\nSELECT 1;\n" },
+      }).classification
+    ).toBe("TWO_WAY_DOOR");
+    expect(
+      evaluateOneWayDoors(nextConfig, ["ops/reset.sql"], {
+        "ops/reset.sql": { kind: "raw", content: "SELECT FORCE_RESET;\n" },
+      }).classification
+    ).toBe("HUMAN_REVIEW_REQUIRED");
+  });
+
+  it("distinguishes SQL-in-code from lowercase Tailwind utility classes and ignores unchanged hunk context", () => {
+    const starterCodeSqlConfig = parseOneWayDoorsConfig(`
+version: 1
+rules:
+  - id: destructive-sql-in-code
+    description: Destructive SQL queries in source code require human approval
+    paths:
+      - "src/**/*.{ts,tsx,js,mjs}"
+    caseSensitive: true
+    contentPatterns:
+      - '(?<![\\w-])DROP\\s+TABLE(?:\\s+[Ii][Ff]\\s+[Ee][Xx][Ii][Ss][Tt][Ss])?\\s+["''\`\\[]?[A-Za-z_][\\w$.-]*'
+      - '(?<![\\w-])TRUNCATE(?:\\s+[Tt][Aa][Bb][Ll][Ee])?\\s+["''\`\\[]?[A-Za-z_][\\w$.-]*'
+    action: require_human_review
+`);
+
+    const tailwindOnlyDiff = {
+      "src/components/Table.tsx": [
+        "--- a/src/components/Table.tsx",
+        "+++ b/src/components/Table.tsx",
+        "@@ -1,1 +1,2 @@",
+        " export function Cell() {",
+        '+  return <span className="truncate table w-full">Cell</span>;',
+        " }",
+      ].join("\n"),
+    };
+    expect(evaluateOneWayDoors(starterCodeSqlConfig, ["src/components/Table.tsx"], tailwindOnlyDiff).classification).toBe(
+      "TWO_WAY_DOOR"
+    );
+
+    const dropUsersDiff = {
+      "src/db/reset.ts": [
+        "--- a/src/db/reset.ts",
+        "+++ b/src/db/reset.ts",
+        "@@ -1,1 +1,2 @@",
+        " export async function reset(db: { execute: (q: string) => Promise<void> }) {",
+        '+  await db.execute("DROP TABLE users");',
+        " }",
+      ].join("\n"),
+    };
+    const dropRes = evaluateOneWayDoors(starterCodeSqlConfig, ["src/db/reset.ts"], dropUsersDiff);
+    expect(dropRes.classification).toBe("HUMAN_REVIEW_REQUIRED");
+    expect(dropRes.matches[0]?.ruleId).toBe("destructive-sql-in-code");
+
+    const truncateSessionsDiff = {
+      "src/db/reset.ts": [
+        "--- a/src/db/reset.ts",
+        "+++ b/src/db/reset.ts",
+        "@@ -1,1 +1,2 @@",
+        " export async function clear(db: { execute: (q: string) => Promise<void> }) {",
+        '+  await db.execute("TRUNCATE TABLE sessions");',
+        " }",
+      ].join("\n"),
+    };
+    expect(evaluateOneWayDoors(starterCodeSqlConfig, ["src/db/reset.ts"], truncateSessionsDiff).classification).toBe(
+      "HUMAN_REVIEW_REQUIRED"
+    );
+
+    const unchangedContextDiff = {
+      "src/db/legacy.ts": [
+        "--- a/src/db/legacy.ts",
+        "+++ b/src/db/legacy.ts",
+        "@@ -4,4 +4,5 @@",
+        ' // existing query retained',
+        ' const sql = "DROP TABLE legacy_archive";',
+        '+const unrelatedLabel = "ok";',
+        " export { sql };",
+      ].join("\n"),
+    };
+    expect(evaluateOneWayDoors(starterCodeSqlConfig, ["src/db/legacy.ts"], unchangedContextDiff).classification).toBe(
+      "TWO_WAY_DOOR"
+    );
+  });
 });

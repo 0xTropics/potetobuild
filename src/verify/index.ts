@@ -29,6 +29,7 @@ export interface WaitForHttpOptions {
   timeoutMs?: number;
   intervalMs?: number;
   validateBody?: (body: string, response: Response) => boolean;
+  process?: ManagedProcessHandle;
 }
 
 const VALID_RUN_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -152,6 +153,30 @@ export async function stopManagedProcess(handle: ManagedProcessHandle, graceMs =
   }
 }
 
+function sleepWithEarlyExit(ms: number, proc?: ManagedProcessHandle): Promise<void> {
+  if (!proc) return sleep(ms);
+  if (proc.exited) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      proc.child.off("exit", onExit);
+      resolve();
+    }, ms);
+    proc.child.once("exit", onExit);
+  });
+}
+
+function assertProcessAlive(url: string, proc?: ManagedProcessHandle): void {
+  if (proc?.exited) {
+    throw new Error(
+      `Managed process '${proc.cmd}' (pid ${proc.pid}) exited early with code ${String(proc.exitCode)} while waiting for ${url}. Log: ${proc.logFile}`
+    );
+  }
+}
+
 /**
  * Poll `url` until it returns HTTP 2xx and passes an optional response-body predicate.
  */
@@ -162,9 +187,18 @@ export async function waitForHttpReady(url: string, options: WaitForHttpOptions 
   let lastReason = "no response received";
 
   while (Date.now() < deadline) {
+    assertProcessAlive(url, options.process);
+    const abortCtrl = new AbortController();
+    const timeoutSignal = AbortSignal.timeout(Math.min(3000, Math.max(500, deadline - Date.now())));
+    const onEarlyExit = () => abortCtrl.abort(new Error("managed process exited"));
+    options.process?.child.once("exit", onEarlyExit);
+    if (options.process?.exited) {
+      options.process.child.off("exit", onEarlyExit);
+      assertProcessAlive(url, options.process);
+    }
     try {
       const response = await fetch(url, {
-        signal: AbortSignal.timeout(Math.min(3000, Math.max(500, deadline - Date.now()))),
+        signal: AbortSignal.any([timeoutSignal, abortCtrl.signal]),
       });
       const body = await response.text();
       if (response.ok && (!options.validateBody || options.validateBody(body, response))) {
@@ -173,10 +207,14 @@ export async function waitForHttpReady(url: string, options: WaitForHttpOptions 
       lastReason = `HTTP ${response.status} failed readiness predicate`;
     } catch (err) {
       lastReason = err instanceof Error ? err.message : String(err);
+    } finally {
+      options.process?.child.off("exit", onEarlyExit);
     }
-    await sleep(intervalMs);
+    assertProcessAlive(url, options.process);
+    await sleepWithEarlyExit(intervalMs, options.process);
   }
 
+  assertProcessAlive(url, options.process);
   throw new Error(`Timed out waiting for ${url} after ${timeoutMs}ms (${lastReason})`);
 }
 

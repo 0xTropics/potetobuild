@@ -7,7 +7,7 @@ Deterministic verification environment, ESLint boundary/footgun rules, one-way-d
 - `npm run build`: compile `src/` into `dist/`.
 - `npm run lint`: run ESLint with potetobuild's own boundary, footgun, and comment rules.
 - `npm run verify:static`: run `typecheck`, `build`, `lint`, `check:repo`, `check:boundaries`, and Vitest unit tests.
-- `npm run verify:runtime`: launch isolated fixture web app, run all 6 red-to-green mutations (including headless Chromium), and save Proof Bundle under `.verify/artifacts/latest/`.
+- `npm run verify:runtime`: launch isolated fixture web app, run all 7 red-to-green mutations (including headless Chromium), and save Proof Bundle under `.verify/artifacts/latest/`.
 - `npm run verify`: run `verify:static` followed by `verify:runtime`.
 
 ## Architecture & Boundaries

@@ -1,11 +1,17 @@
 # Prerequisite: install potetobuild as a git or local devDependency in this repo
-# so `potetobuild` bin (`npm run check:doors`) and `potetobuild/eslint` resolve in CI.
+# so `potetobuild` bin and `potetobuild/eslint` resolve in CI.
+# Hardening recommendations for repo owners:
+#   - Protect `.github/**`, `.verify/**`, and `package*.json` with CODEOWNERS + branch protection
+#   - Remove stale `one-way-door-approved` labels on PR synchronize / force-push events
 name: potetobuild Gate
 
 on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -15,25 +21,56 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Guard dependency and CI one-way doors
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HAS_DOOR_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'one-way-door-approved') }}
+        run: |
+          set +e
+          git diff --quiet "origin/${BASE_REF}...HEAD" -- package.json package-lock.json pnpm-lock.yaml yarn.lock .npmrc .github/workflows/potetobuild-ci.yml
+          diff_code=$?
+          set -e
+          if [ "$diff_code" -eq 1 ]; then
+            echo "## Door Classification: HUMAN_REVIEW_REQUIRED" >> "$GITHUB_STEP_SUMMARY"
+            echo "This PR modifies dependency lockfiles, npm config, or .github/workflows/potetobuild-ci.yml." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$HAS_DOOR_APPROVAL" != "true" ]; then
+              echo "::error::Dependency or CI workflow change requires human review and the 'one-way-door-approved' PR label."
+              exit 1
+            fi
+          elif [ "$diff_code" -ne 0 ]; then
+            echo "::error::Failed to diff one-way-door guard paths against origin/${BASE_REF} (git exit ${diff_code})."
+            exit "$diff_code"
+          fi
+
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
 
       - run: npm ci
-      - run: npm run verify:static
 
       - name: Classify one-way doors
         id: doors
         shell: bash
         env:
+          BASE_REF: ${{ github.base_ref }}
           HAS_DOOR_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'one-way-door-approved') }}
         run: |
+          base_cfg="$RUNNER_TEMP/base-one-way-doors.yml"
+          if git cat-file -e "origin/${BASE_REF}:.verify/one-way-doors.yml" 2>/dev/null; then
+            git show "origin/${BASE_REF}:.verify/one-way-doors.yml" > "$base_cfg"
+          else
+            cp .verify/one-way-doors.yml "$base_cfg"
+          fi
           set +e
-          npm run --silent check:doors -- --base "origin/${{ github.base_ref }}" --json > doors.json
+          node node_modules/potetobuild/dist/cli/index.js check-doors \
+            --base "origin/${BASE_REF}" \
+            --config "$base_cfg" \
+            --json > "$RUNNER_TEMP/doors.json"
           code=$?
           set -e
-          cat doors.json
+          cat "$RUNNER_TEMP/doors.json"
           if [ "$code" -eq 2 ]; then
             echo "## Door Classification: HUMAN_REVIEW_REQUIRED" >> "$GITHUB_STEP_SUMMARY"
             echo "This PR touches one-way-door paths or patterns." >> "$GITHUB_STEP_SUMMARY"
@@ -46,3 +83,5 @@ jobs:
           else
             echo "## Door Classification: TWO_WAY_DOOR" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - run: npm run verify:static

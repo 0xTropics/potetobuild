@@ -14,6 +14,7 @@ export interface PotetoBuildEslintOptions {
   allowTimersInFiles?: string[];
   allowUseEffectInFiles?: string[];
   strictComments?: boolean;
+  requireConstraintTag?: boolean;
 }
 
 export const potetobuildPlugin: ESLint.Plugin = {
@@ -42,6 +43,7 @@ export function createPotetoBuildConfig(options: PotetoBuildEslintOptions = {}):
     allowTimersInFiles = [],
     allowUseEffectInFiles = [],
     strictComments = false,
+    requireConstraintTag = false,
   } = options;
 
   const boundaryOpts = {
@@ -70,7 +72,7 @@ export function createPotetoBuildConfig(options: PotetoBuildEslintOptions = {}):
       rules: {
         "potetobuild/no-cross-boundary-imports": ["error", boundaryOpts],
         "potetobuild/no-footguns": ["error", footgunOpts],
-        "potetobuild/no-excuse-comments": ["error", { strict: strictComments }],
+        "potetobuild/no-excuse-comments": ["error", { strict: strictComments, requireConstraintTag }],
       },
     },
   ];

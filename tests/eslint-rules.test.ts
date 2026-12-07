@@ -183,4 +183,169 @@ describe("potetobuild ESLint rules", () => {
     );
     expect(typeExportRes?.messages ?? []).toEqual([]);
   });
+
+  it("supports fromDirective, Next.js allowlist globs, JSDoc wording, and standard ESLint disable reasons", async () => {
+    const dir = makeTempDir();
+    const dummyNextPlugin = {
+      rules: {
+        "no-img-element": {
+          meta: { docs: { description: "test stub" } },
+          create: () => ({}),
+        },
+      },
+    };
+    const eslint = new ESLint({
+      cwd: dir,
+      overrideConfigFile: true,
+      overrideConfig: [
+        {
+          files: ["**/*.ts", "**/*.tsx"],
+          languageOptions: { parser: tseslint.parser },
+          linterOptions: { reportUnusedDisableDirectives: "off" },
+          plugins: { "@next/next": dummyNextPlugin },
+        },
+        ...createPotetoBuildConfig({
+          rootDir: dir,
+          banTimers: true,
+          allowTimersInFiles: ["src/app/(auth)/[id]/**"],
+          boundaries: [
+            {
+              id: "client-directive-no-server",
+              from: "src/app/**",
+              fromDirective: "use client",
+              disallow: ["src/server/**"],
+              message: "Client directive files cannot import server code.",
+            },
+          ],
+        }),
+      ],
+    });
+
+    const clientFile = `"use client";\nimport { db } from "../../server/db";\nexport const C = db;\n`;
+    const [clientRes] = await eslint.lintText(clientFile, {
+      filePath: path.join(dir, "src/app/(auth)/widget.tsx"),
+    });
+    expect(clientRes?.messages.map((m) => m.ruleId)).toEqual(["potetobuild/no-cross-boundary-imports"]);
+
+    const serverComponentFile = `import { db } from "../../server/db";\nexport const Page = db;\n`;
+    const [serverRes] = await eslint.lintText(serverComponentFile, {
+      filePath: path.join(dir, "src/app/(auth)/page.tsx"),
+    });
+    expect(serverRes?.messages ?? []).toEqual([]);
+
+    const escapedDirective = `"use\\x20client";\nimport { db } from "../../server/db";\nexport const Esc = db;\n`;
+    const [escapedDirRes] = await eslint.lintText(escapedDirective, {
+      filePath: path.join(dir, "src/app/(auth)/escaped.tsx"),
+    });
+    expect(escapedDirRes?.messages ?? []).toEqual([]);
+
+    const parenthesizedDirective = `("use client");\nimport { db } from "../../server/db";\nexport const Paren = db;\n`;
+    const [parenDirRes] = await eslint.lintText(parenthesizedDirective, {
+      filePath: path.join(dir, "src/app/(auth)/paren.tsx"),
+    });
+    expect(parenDirRes?.messages ?? []).toEqual([]);
+
+    const afterUseStrict = `"use strict";\n"use client";\nimport { db } from "../../server/db";\nexport const StrictClient = db;\n`;
+    const [strictClientRes] = await eslint.lintText(afterUseStrict, {
+      filePath: path.join(dir, "src/app/(auth)/strict-client.tsx"),
+    });
+    expect(strictClientRes?.messages.map((m) => m.ruleId)).toEqual(["potetobuild/no-cross-boundary-imports"]);
+
+    const allowedTimerCode = [
+      `/** Toast helper preserves legacy signature for now; safe wrapper. */`,
+      `export function showLater() {`,
+      `  setTimeout(() => {}, 10);`,
+      `}`,
+      `export function avatar() {`,
+      `  // eslint-disable-next-line @next/next/no-img-element -- renders local blob URL from FileReader`,
+      `  return "img";`,
+      `}`,
+    ].join("\n");
+    const [allowedRes] = await eslint.lintText(allowedTimerCode, {
+      filePath: path.join(dir, "src/app/(auth)/[id]/toast.ts"),
+    });
+    expect(allowedRes?.messages ?? []).toEqual([]);
+
+    const badComments = [
+      `/** TODO remove me */`,
+      `// for now keep skipping`,
+      `// eslint-disable-next-line @next/next/no-img-element -- temporary workaround`,
+      `// eslint-disable-next-line @next/next/no-img-element`,
+      `export const x = 1;`,
+    ].join("\n");
+    const [badCommentsRes] = await eslint.lintText(badComments, {
+      filePath: path.join(dir, "src/app/plain.ts"),
+    });
+    expect(badCommentsRes?.messages.filter((m) => m.ruleId === "potetobuild/no-excuse-comments")).toHaveLength(4);
+
+    const strictConstraintEslint = new ESLint({
+      cwd: dir,
+      overrideConfigFile: true,
+      overrideConfig: [
+        {
+          files: ["**/*.ts"],
+          languageOptions: { parser: tseslint.parser },
+          linterOptions: { reportUnusedDisableDirectives: "off" },
+          plugins: { "@next/next": dummyNextPlugin },
+        },
+        ...createPotetoBuildConfig({
+          rootDir: dir,
+          requireConstraintTag: true,
+        }),
+      ],
+    });
+    const [missingTagRes] = await strictConstraintEslint.lintText(
+      `// eslint-disable-next-line @next/next/no-img-element -- renders local blob URL cleanly\nexport const img = 1;\n`,
+      { filePath: path.join(dir, "src/app/strict.ts") }
+    );
+    expect(missingTagRes?.messages.map((m) => m.ruleId)).toEqual(["potetobuild/no-excuse-comments"]);
+
+    const [inlineOffRes] = await eslint.lintText(
+      `/* eslint potetobuild/no-footguns: off */\nsetTimeout(() => {}, 1);\n`,
+      { filePath: path.join(dir, "src/app/inline-off.ts") }
+    );
+    expect(inlineOffRes?.messages.map((m) => m.ruleId)).toEqual(["potetobuild/no-excuse-comments"]);
+
+    const [inlineArrayZeroRes] = await eslint.lintText(
+      `/* eslint potetobuild/no-footguns: [0, {}] */\nsetTimeout(() => {}, 1);\n`,
+      { filePath: path.join(dir, "src/app/inline-zero.ts") }
+    );
+    expect(inlineArrayZeroRes?.messages.map((m) => m.ruleId)).toEqual(["potetobuild/no-excuse-comments"]);
+
+    const [inlineConstrainedRes] = await eslint.lintText(
+      `/* eslint potetobuild/no-footguns: ["off"] -- @constraint: third-party SDK clock hook requires timer */\nsetTimeout(() => {}, 1);\n`,
+      { filePath: path.join(dir, "src/app/inline-constrained.ts") }
+    );
+    expect(inlineConstrainedRes?.messages ?? []).toEqual([]);
+
+    const [inlineNonPotetoRes] = await eslint.lintText(
+      `/* eslint no-console: off, potetobuild/no-footguns: error */\nexport const cleanInline = 1;\n`,
+      { filePath: path.join(dir, "src/app/inline-other.ts") }
+    );
+    expect(inlineNonPotetoRes?.messages ?? []).toEqual([]);
+
+    const [inlineNumericErrorRes] = await eslint.lintText(
+      `/* eslint potetobuild/no-footguns: 2 */\nexport const cleanNumeric = 1;\n`,
+      { filePath: path.join(dir, "src/app/inline-num-err.ts") }
+    );
+    expect(inlineNumericErrorRes?.messages ?? []).toEqual([]);
+
+    const inProcessInlineOverrides = [
+      `/* eslint {"potetobuild/no-footguns": "off"} */\nsetTimeout(() => {}, 1);\n`,
+      `/* eslint {potetobuild/no-footguns: off} */\nsetTimeout(() => {}, 1);\n`,
+      `/* eslint potetobuild/no-footguns: -0 */\nsetTimeout(() => {}, 1);\n`,
+      `/* eslint potetobuild/no-footguns: 0.0 */\nsetTimeout(() => {}, 1);\n`,
+      `/* eslint "potetobuild\\/no-footguns": "off" */\nsetTimeout(() => {}, 1);\n`,
+      `/* eslint "potetobuild\\u002fno-footguns": "off" */\nsetTimeout(() => {}, 1);\n`,
+      `/* eslint potetobuild/no-footguns: warn */\nsetTimeout(() => {}, 1);\n`,
+      `/* eslint potetobuild/no-footguns: 1 */\nsetTimeout(() => {}, 1);\n`,
+      `/* eslint potetobuild/no-footguns: [2, {"banTimers": false}] */\nsetTimeout(() => {}, 1);\n`,
+    ];
+    for (let idx = 0; idx < inProcessInlineOverrides.length; idx++) {
+      const [res] = await eslint.lintText(inProcessInlineOverrides[idx]!, {
+        filePath: path.join(dir, `src/app/inline-override-${idx}.ts`),
+      });
+      expect(res?.messages.some((m) => m.ruleId === "potetobuild/no-excuse-comments")).toBe(true);
+    }
+  });
 });

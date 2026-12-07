@@ -11,7 +11,12 @@ export interface FeatureMapValidationResult {
   errors: string[];
 }
 
-const PLACEHOLDER_RE = /\b(TODO|TBD|FIXME|XXX)\b|<fill\b|<placeholder\b|\.\.\./i;
+const WORD_PLACEHOLDER_RE = /\b(?:TODO|TBD|FIXME|XXX)\b|<fill\b|<placeholder\b/i;
+const ELLIPSIS_PLACEHOLDER_RE = /^(?:(?:[-*>]|[0-9]+\.)\s+)?(?:["'`]?(?:\.{3,}|…)["'`]?)(?:\s*\([^)]*\))?$/;
+
+function hasPlaceholderToken(text: string): boolean {
+  return WORD_PLACEHOLDER_RE.test(text) || ELLIPSIS_PLACEHOLDER_RE.test(text.trim());
+}
 
 /**
  * Parse and validate a `.verify/feature-map.md` file.
@@ -50,12 +55,14 @@ export function parseAndValidateFeatureMap(markdown: string): FeatureMapValidati
       errors.push(`Line ${sec.line}: Feature heading cannot be empty.`);
       continue;
     }
-    if (PLACEHOLDER_RE.test(sec.name)) {
+    if (hasPlaceholderToken(sec.name)) {
       errors.push(`Line ${sec.line}: Feature name '${sec.name}' contains a placeholder token.`);
     }
 
     let reach = "";
     let proof = "";
+    let reachHasPlaceholder = false;
+    let proofHasPlaceholder = false;
     let activeField: "reach" | "proof" | null = null;
 
     for (const rawLine of sec.bodyLines) {
@@ -67,8 +74,10 @@ export function parseAndValidateFeatureMap(markdown: string): FeatureMapValidati
         activeField = key;
         if (key === "reach") {
           reach = val;
+          if (val && hasPlaceholderToken(val)) reachHasPlaceholder = true;
         } else {
           proof = val;
+          if (val && hasPlaceholderToken(val)) proofHasPlaceholder = true;
         }
         continue;
       }
@@ -79,6 +88,10 @@ export function parseAndValidateFeatureMap(markdown: string): FeatureMapValidati
       }
 
       if (activeField && trimmed.length > 0) {
+        if (hasPlaceholderToken(trimmed)) {
+          if (activeField === "reach") reachHasPlaceholder = true;
+          else proofHasPlaceholder = true;
+        }
         if (activeField === "reach") {
           reach = reach ? `${reach} ${trimmed}` : trimmed;
         } else {
@@ -89,13 +102,13 @@ export function parseAndValidateFeatureMap(markdown: string): FeatureMapValidati
 
     if (!reach) {
       errors.push(`Feature '${sec.name}' (line ${sec.line}) is missing a non-empty '**Reach:**' entry.`);
-    } else if (PLACEHOLDER_RE.test(reach)) {
+    } else if (reachHasPlaceholder || hasPlaceholderToken(reach)) {
       errors.push(`Feature '${sec.name}' (line ${sec.line}) '**Reach:**' contains a placeholder token.`);
     }
 
     if (!proof) {
       errors.push(`Feature '${sec.name}' (line ${sec.line}) is missing a non-empty '**Proof:**' entry.`);
-    } else if (PLACEHOLDER_RE.test(proof)) {
+    } else if (proofHasPlaceholder || hasPlaceholderToken(proof)) {
       errors.push(`Feature '${sec.name}' (line ${sec.line}) '**Proof:**' contains a placeholder token.`);
     }
 

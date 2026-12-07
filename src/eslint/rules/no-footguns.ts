@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { Rule } from "eslint";
-import picomatch from "picomatch";
+import { compileGlobMatcher } from "../../core/glob.js";
 
 export interface NoFootgunsOptions {
   rootDir?: string;
@@ -23,7 +23,7 @@ function getRelPath(filename: string, rootDir: string): string {
 
 function matchesAnyGlob(relPath: string, globs: string[]): boolean {
   if (!relPath || globs.length === 0) return false;
-  return globs.some((g) => picomatch(g, { dot: true })(relPath));
+  return globs.some((g) => compileGlobMatcher(g)(relPath));
 }
 
 export const noFootgunsRule: Rule.RuleModule = {

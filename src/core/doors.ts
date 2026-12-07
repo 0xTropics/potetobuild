@@ -1,11 +1,12 @@
-import picomatch from "picomatch";
 import YAML from "yaml";
+import { compileGlobMatcher } from "./glob.js";
 
 export interface OneWayDoorRule {
   id: string;
   description: string;
   paths: string[];
   contentPatterns?: string[];
+  caseSensitive?: boolean;
   action: "require_human_review";
 }
 
@@ -35,45 +36,136 @@ function normalizePath(filePath: string): string {
   return filePath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
 }
 
-function extractChangedDiffLines(diffText: string): string[] {
+interface DiffSideHunk {
+  text: string;
+  changedSpans: Array<[number, number]>;
+}
+
+interface ParsedDiffContent {
+  kind: "hunks";
+  sides: DiffSideHunk[];
+}
+
+interface ParsedRawContent {
+  kind: "raw";
+  content: string;
+}
+
+type PreparedDiff = ParsedDiffContent | ParsedRawContent;
+
+function buildHunkSides(hunkLines: string[]): DiffSideHunk[] {
+  let newText = "";
+  let oldText = "";
+  const newChangedSpans: Array<[number, number]> = [];
+  const oldChangedSpans: Array<[number, number]> = [];
+
+  for (const line of hunkLines) {
+    if (line.startsWith("\\ ")) {
+      continue;
+    }
+    if (line.startsWith("+")) {
+      const text = line.slice(1);
+      const start = newText.length;
+      newText += text;
+      const end = newText.length;
+      newChangedSpans.push([start, end > start ? end : start + 1]);
+      newText += "\n";
+    } else if (line.startsWith("-")) {
+      const text = line.slice(1);
+      const start = oldText.length;
+      oldText += text;
+      const end = oldText.length;
+      oldChangedSpans.push([start, end > start ? end : start + 1]);
+      oldText += "\n";
+    } else {
+      const text = line.startsWith(" ") ? line.slice(1) : line;
+      newText += `${text}\n`;
+      oldText += `${text}\n`;
+    }
+  }
+
+  const sides: DiffSideHunk[] = [];
+  if (newChangedSpans.length > 0) {
+    sides.push({ text: newText, changedSpans: newChangedSpans });
+  }
+  if (oldChangedSpans.length > 0) {
+    sides.push({ text: oldText, changedSpans: oldChangedSpans });
+  }
+  return sides;
+}
+
+function prepareDiffContent(diffEntry: DiffInput): PreparedDiff {
+  if (typeof diffEntry !== "string" && diffEntry.kind === "raw") {
+    return { kind: "raw", content: diffEntry.content };
+  }
+
+  const diffText = typeof diffEntry === "string" ? diffEntry : diffEntry.content;
   const lines = diffText.split(/\r?\n/);
   const hasHunkHeaders = lines.some((line) => line.startsWith("@@ "));
 
   if (hasHunkHeaders) {
-    const changed: string[] = [];
+    const sides: DiffSideHunk[] = [];
+    let currentHunk: string[] = [];
     let inHunk = false;
+
+    const flushHunk = (): void => {
+      if (currentHunk.length > 0) {
+        sides.push(...buildHunkSides(currentHunk));
+        currentHunk = [];
+      }
+    };
+
     for (const line of lines) {
       if (line.startsWith("diff --git ")) {
+        flushHunk();
         inHunk = false;
         continue;
       }
       if (line.startsWith("@@ ")) {
+        flushHunk();
         inHunk = true;
         continue;
       }
       if (!inHunk) {
         continue;
       }
-      if (line.startsWith("+") || line.startsWith("-")) {
-        changed.push(line.slice(1));
-      }
+      currentHunk.push(line);
     }
-    return changed;
+    flushHunk();
+    return { kind: "hunks", sides };
   }
 
   const hasGitFileHeaders = lines.some((line) => /^(?:---|\+\+\+) (?:[ab]\/|\/dev\/null)/.test(line));
   if (hasGitFileHeaders) {
-    const changed: string[] = [];
-    for (const line of lines) {
-      if (/^(?:---|\+\+\+) (?:[ab]\/|\/dev\/null)/.test(line)) continue;
-      if (line.startsWith("+") || line.startsWith("-")) {
-        changed.push(line.slice(1));
-      }
-    }
-    return changed;
+    const bodyLines = lines.filter((line) => !/^(?:---|\+\+\+) (?:[ab]\/|\/dev\/null)/.test(line));
+    return { kind: "hunks", sides: buildHunkSides(bodyLines) };
   }
 
-  return lines;
+  return { kind: "raw", content: diffText };
+}
+
+function regexOverlapsChangedSpan(regex: RegExp, side: DiffSideHunk): boolean {
+  regex.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(side.text)) !== null) {
+    const start = match.index;
+    const end = match[0].length > 0 ? start + match[0].length : start + 1;
+    if (side.changedSpans.some(([spanStart, spanEnd]) => start < spanEnd && end > spanStart)) {
+      return true;
+    }
+    if (match[0].length === 0) {
+      regex.lastIndex++;
+    }
+  }
+  return false;
+}
+
+function matchesPreparedDiff(regex: RegExp, prepared: PreparedDiff): boolean {
+  if (prepared.kind === "raw") {
+    regex.lastIndex = 0;
+    return regex.test(prepared.content);
+  }
+  return prepared.sides.some((side) => regexOverlapsChangedSpan(regex, side));
 }
 
 /**
@@ -117,6 +209,9 @@ export function parseOneWayDoorsConfig(yamlText: string): OneWayDoorsConfig {
     if (r.action !== "require_human_review") {
       throw new Error(`one-way-doors rule '${r.id}' action must be 'require_human_review'.`);
     }
+    if (r.caseSensitive !== undefined && typeof r.caseSensitive !== "boolean") {
+      throw new Error(`one-way-doors rule '${r.id}' caseSensitive must be a boolean when provided.`);
+    }
 
     let contentPatterns: string[] | undefined;
     if (r.contentPatterns !== undefined) {
@@ -127,9 +222,10 @@ export function parseOneWayDoorsConfig(yamlText: string): OneWayDoorsConfig {
       ) {
         throw new Error(`one-way-doors rule '${r.id}' contentPatterns must be a non-empty string array.`);
       }
+      const flags = r.caseSensitive ? "g" : "gi";
       for (const pat of r.contentPatterns as string[]) {
         try {
-          new RegExp(pat, "i");
+          new RegExp(pat, flags);
         } catch (err) {
           throw new Error(
             `one-way-doors rule '${r.id}' has invalid regex '${pat}': ${err instanceof Error ? err.message : String(err)}`
@@ -144,6 +240,7 @@ export function parseOneWayDoorsConfig(yamlText: string): OneWayDoorsConfig {
       description: r.description.trim(),
       paths: (r.paths as string[]).map((p) => p.trim()),
       ...(contentPatterns ? { contentPatterns } : {}),
+      ...(r.caseSensitive !== undefined ? { caseSensitive: r.caseSensitive } : {}),
       action: "require_human_review",
     };
   });
@@ -167,12 +264,14 @@ export function evaluateOneWayDoors(
 
   const compiledRules = config.rules.map((rule) => ({
     rule,
-    pathMatchers: rule.paths.map((glob) => picomatch(glob, { dot: true })),
+    pathMatchers: rule.paths.map((glob) => compileGlobMatcher(glob)),
     contentRegexes: (rule.contentPatterns ?? []).map((pat) => ({
       pattern: pat,
-      regex: new RegExp(pat, "i"),
+      regex: new RegExp(pat, rule.caseSensitive ? "g" : "gi"),
     })),
   }));
+
+  const preparedCache = new Map<string, PreparedDiff>();
 
   for (const rawFile of changedFiles) {
     const file = normalizePath(rawFile);
@@ -210,13 +309,12 @@ export function evaluateOneWayDoors(
         continue;
       }
 
-      const changedLines =
-        typeof diffEntry === "string"
-          ? extractChangedDiffLines(diffEntry)
-          : diffEntry.kind === "raw"
-            ? diffEntry.content.split(/\r?\n/)
-            : extractChangedDiffLines(diffEntry.content);
-      const hit = contentRegexes.find(({ regex }) => changedLines.some((line) => regex.test(line)));
+      let prepared = preparedCache.get(file);
+      if (!prepared) {
+        prepared = prepareDiffContent(diffEntry);
+        preparedCache.set(file, prepared);
+      }
+      const hit = contentRegexes.find(({ regex }) => matchesPreparedDiff(regex, prepared));
       if (hit) {
         seen.add(dedupKey);
         matches.push({

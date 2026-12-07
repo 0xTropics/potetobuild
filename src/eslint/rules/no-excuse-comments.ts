@@ -1,36 +1,24 @@
 import type { Rule } from "eslint";
+import {
+  ALWAYS_EXCUSE_RE,
+  NON_JSDOC_EXCUSE_RE,
+  hasValidConstraintTag,
+  isJsDocComment,
+  isSuppressionComment,
+  isSuppressionJustified,
+  suppressionErrorMessage,
+} from "../../core/comments.js";
 
 export interface NoExcuseCommentsOptions {
   strict?: boolean;
+  requireConstraintTag?: boolean;
 }
 
-const EXCUSE_PATTERNS = [
-  "\\b(?:" +
-    [
-      "TODO",
-      "FIXME",
-      "HACK",
-      "XXX",
-      "workaround",
-      "quick\\s*fix",
-      "for\\s+now",
-      "temporary",
-      "in\\s+case\\s+it",
-      "larger\\s+change",
-      "hacky",
-      "don'?t\\s+touch",
-    ].join("|") +
-    ")\\b",
-];
-
-const EXCUSE_RE = new RegExp(EXCUSE_PATTERNS[0]!, "i");
-const SUPPRESSION_RE = /\b(?:eslint-disable(?:-next-line|-line)?|@ts-ignore|@ts-nocheck|@ts-expect-error)\b/i;
-const CONSTRAINT_MARKER_RE = /@constraint:/i;
-
-function isJsDocComment(type: string, value: string): boolean {
-  return type === "Block" && value.startsWith("*") && value.trim() !== "*";
-}
-
+/**
+ * ESLint rule banning excuse comments and unjustified suppressions.
+ * Note: Bare all-rule or self-targeting suppressions prevent ESLint from running this rule
+ * in-process and are enforced out-of-band by `findUnjustifiedSuppressions` / `checkRepoStructure`.
+ */
 export const noExcuseCommentsRule: Rule.RuleModule = {
   meta: {
     type: "problem",
@@ -42,6 +30,7 @@ export const noExcuseCommentsRule: Rule.RuleModule = {
         type: "object",
         properties: {
           strict: { type: "boolean" },
+          requireConstraintTag: { type: "boolean" },
         },
         additionalProperties: false,
       },
@@ -51,24 +40,26 @@ export const noExcuseCommentsRule: Rule.RuleModule = {
   create(context) {
     const opts = (context.options[0] as NoExcuseCommentsOptions | undefined) ?? {};
     const strict = opts.strict ?? false;
+    const requireConstraintTag = opts.requireConstraintTag ?? false;
     const sourceCode = context.sourceCode;
 
     return {
       Program() {
         for (const comment of sourceCode.getAllComments()) {
           const text = comment.value;
+          const isJsDoc = isJsDocComment(comment.type, text);
 
-          if (SUPPRESSION_RE.test(text) && !CONSTRAINT_MARKER_RE.test(text)) {
-            context.report({
-              loc: comment.loc ?? { line: 1, column: 0 },
-              message:
-                "Suppressions (eslint-disable / @ts-*) require an explicit '-- @constraint: <reason>' justification; " +
-                "fix the root cause instead.",
-            });
+          if (isSuppressionComment(text, comment.type === "Block")) {
+            if (!isSuppressionJustified(text, requireConstraintTag)) {
+              context.report({
+                loc: comment.loc ?? { line: 1, column: 0 },
+                message: suppressionErrorMessage(requireConstraintTag),
+              });
+            }
             continue;
           }
 
-          if (EXCUSE_RE.test(text)) {
+          if (ALWAYS_EXCUSE_RE.test(text) || (!isJsDoc && NON_JSDOC_EXCUSE_RE.test(text))) {
             context.report({
               loc: comment.loc ?? { line: 1, column: 0 },
               message:
@@ -78,7 +69,7 @@ export const noExcuseCommentsRule: Rule.RuleModule = {
           }
 
           if (strict) {
-            const allowed = isJsDocComment(comment.type, text) || CONSTRAINT_MARKER_RE.test(text);
+            const allowed = isJsDoc || hasValidConstraintTag(text);
             if (!allowed) {
               context.report({
                 loc: comment.loc ?? { line: 1, column: 0 },

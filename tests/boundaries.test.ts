@@ -4,10 +4,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   checkBoundariesInDir,
+  checkBoundariesWithReport,
+  detectFileDirective,
   extractImports,
   parseBoundariesConfig,
   resolveSpecifierTarget,
 } from "../src/core/boundaries.js";
+import { compileGlobMatcher, escapeNextRouteSegments, escapeUnambiguousNextSegments } from "../src/core/glob.js";
 
 const tempDirs: string[] = [];
 
@@ -275,5 +278,219 @@ describe("boundaries", () => {
     );
 
     expect(checkBoundariesInDir(dir, config)).toEqual([]);
+  });
+
+  it("matches Next.js route groups and dynamic segments while preserving extglobs and char ranges", () => {
+    const dir = makeTempRepo({
+      "src/app/(auth)/login/[id]/page.tsx": `import { secret } from "@/server/admin";\nexport default function Page() { return String(secret); }\n`,
+      "src/app/(api)/webhook/[...slug]/route.ts": `import { secret } from "@/server/admin";\nexport function GET() { return secret; }\n`,
+      "src/app/[[...catchall]]/view.tsx": `import { secret } from "@/server/admin";\nexport const v = secret;\n`,
+      "src/app/a/b.ts": `import { secret } from "@/server/admin";\nexport const b = secret;\n`,
+      "src/app/1/x.ts": `export const ok = 1;\n`,
+      "src/server/admin.ts": `export const secret = "s";\n`,
+    });
+
+    const config = parseBoundariesConfig(
+      JSON.stringify({
+        version: 1,
+        include: ["src/**/*.{ts,tsx}"],
+        rules: [
+          {
+            id: "route-group-no-server",
+            from: "src/app/(auth)/login/[id]/**",
+            disallow: ["src/server/**"],
+            message: "Route group UI cannot import server.",
+          },
+          {
+            id: "extglob-non-api-app",
+            from: "src/app/!(api)/**",
+            disallow: ["src/server/**"],
+            message: "Non-api routes blocked from server.",
+          },
+          {
+            id: "catchall-optional",
+            from: "src/app/[[...catchall]]/**",
+            disallow: ["src/server/**"],
+            message: "Optional catchall blocked.",
+          },
+          {
+            id: "alternation-and-range",
+            from: "src/app/(a|c)/[a-z].ts",
+            disallow: ["src/server/**"],
+            message: "Alternation and range rule.",
+          },
+          {
+            id: "catchall-slug",
+            from: "src/app/(api)/webhook/[...slug]/**",
+            disallow: ["src/server/**"],
+            message: "Catch-all slug route blocked.",
+          },
+          {
+            id: "negated-range-respects-literal",
+            from: "src/app/(api)/[^0-9]*/**",
+            disallow: ["src/server/**"],
+            message: "Negated character range should still match non-digit dir.",
+          },
+        ],
+      })
+    );
+
+    const violations = checkBoundariesInDir(dir, config);
+    const byRule = violations.map((v) => `${v.ruleId}:${v.file}`);
+    expect(byRule).toContain("route-group-no-server:src/app/(auth)/login/[id]/page.tsx");
+    expect(byRule).toContain("extglob-non-api-app:src/app/(auth)/login/[id]/page.tsx");
+    expect(byRule).toContain("catchall-optional:src/app/[[...catchall]]/view.tsx");
+    expect(byRule).toContain("alternation-and-range:src/app/a/b.ts");
+    expect(byRule).toContain("catchall-slug:src/app/(api)/webhook/[...slug]/route.ts");
+    expect(byRule).toContain("negated-range-respects-literal:src/app/(api)/webhook/[...slug]/route.ts");
+  });
+
+  it("emits ruleStats and warnings when a boundary rule matches zero files", () => {
+    const dir = makeTempRepo({
+      "src/client/view.ts": `export const ok = 1;\n`,
+    });
+
+    const config = parseBoundariesConfig(
+      JSON.stringify({
+        version: 1,
+        include: ["src/**/*.ts"],
+        rules: [
+          {
+            id: "matched-rule",
+            from: "src/client/**",
+            disallow: ["src/server/**"],
+            message: "No server",
+          },
+          {
+            id: "dead-rule",
+            from: "src/nonexistent/**",
+            disallow: ["src/server/**"],
+            message: "Never matches",
+          },
+        ],
+      })
+    );
+
+    const report = checkBoundariesWithReport(dir, config);
+    expect(report.violations).toEqual([]);
+    expect(report.checkedFiles).toBe(1);
+    expect(report.ruleStats).toEqual([
+      { ruleId: "matched-rule", matchedFiles: 1 },
+      { ruleId: "dead-rule", matchedFiles: 0 },
+    ]);
+    expect(report.warnings).toHaveLength(1);
+    expect(report.warnings[0]).toContain("dead-rule");
+  });
+
+  it("enforces fromDirective strictly on leading directive prologues", () => {
+    expect(detectFileDirective(`'use client';\nimport { x } from './x';\n`, "a.tsx")).toBe("use client");
+    expect(detectFileDirective(`// "use client";\nimport { x } from './x';\n`, "a.tsx")).toBeNull();
+    expect(detectFileDirective(`import { x } from './x';\nfunction f() { "use client"; }\n`, "a.tsx")).toBeNull();
+    expect(detectFileDirective(`"use server";\nexport async function act() {}\n`, "a.ts")).toBe("use server");
+
+    expect(() =>
+      parseBoundariesConfig(
+        JSON.stringify({
+          version: 1,
+          include: ["src/**/*.ts"],
+          rules: [
+            {
+              id: "bad-dir",
+              from: "src/**",
+              fromDirective: "use strict",
+              disallow: ["src/server/**"],
+              message: "Bad directive",
+            },
+          ],
+        })
+      )
+    ).toThrow(/fromDirective/i);
+
+    const dir = makeTempRepo({
+      "src/app/widget.tsx": `"use client";\nimport { db } from "../server/db";\nexport const w = db;\n`,
+      "src/app/page.tsx": `// "use client";\nimport { db } from "../server/db";\nexport const p = db;\n`,
+      "src/app/actions.ts": `"use server";\nimport { secret } from "../internal/secret";\nexport const a = secret;\n`,
+      "src/server/db.ts": `export const db = 1;\n`,
+      "src/internal/secret.ts": `export const secret = 2;\n`,
+    });
+
+    const config = parseBoundariesConfig(
+      JSON.stringify({
+        version: 1,
+        include: ["src/**/*.{ts,tsx}"],
+        rules: [
+          {
+            id: "use-client-no-server",
+            from: "src/app/**",
+            fromDirective: "use client",
+            disallow: ["src/server/**"],
+            message: "Client components cannot import server modules.",
+          },
+          {
+            id: "use-server-no-internal",
+            from: "src/app/**",
+            fromDirective: "use server",
+            disallow: ["src/internal/**"],
+            message: "Server actions cannot import internal.",
+          },
+        ],
+      })
+    );
+
+    const report = checkBoundariesWithReport(dir, config);
+    expect(report.violations.map((v) => `${v.ruleId}:${v.file}`)).toEqual([
+      "use-server-no-internal:src/app/actions.ts",
+      "use-client-no-server:src/app/widget.tsx",
+    ]);
+    expect(report.ruleStats).toEqual([
+      { ruleId: "use-client-no-server", matchedFiles: 1 },
+      { ruleId: "use-server-no-internal", matchedFiles: 1 },
+    ]);
+
+    expect(detectFileDirective(`"use\\x20client";\nimport { x } from "./x";\n`, "a.tsx")).toBeNull();
+    expect(detectFileDirective(`("use client");\nimport { x } from "./x";\n`, "a.tsx")).toBeNull();
+    expect(detectFileDirective(`("use client");\n"use server";\n`, "a.tsx")).toBeNull();
+    expect(detectFileDirective(`"use strict";\n"use client";\nexport const x = 1;\n`, "a.tsx")).toBe("use client");
+  });
+
+  it("supports brace-listed route groups and intercepting routes while preserving glob character classes", () => {
+    const bracketMatcher = compileGlobMatcher("src/**/[abc].ts");
+    expect(bracketMatcher("src/a.ts")).toBe(true);
+    expect(bracketMatcher("src/c.ts")).toBe(true);
+    expect(bracketMatcher("src/[abc].ts")).toBe(true);
+    expect(bracketMatcher("src/d.ts")).toBe(false);
+
+    const mixedRangeMatcher = compileGlobMatcher("src/**/[ab-z].ts");
+    expect(mixedRangeMatcher("src/c.ts")).toBe(true);
+    expect(mixedRangeMatcher("src/[ab-z].ts")).toBe(false);
+
+    const identRangeMatcher = compileGlobMatcher("src/**/[_a-zA-Z].ts");
+    expect(identRangeMatcher("src/_.ts")).toBe(true);
+    expect(identRangeMatcher("src/Z.ts")).toBe(true);
+    expect(identRangeMatcher("src/[_a-zA-Z].ts")).toBe(false);
+
+    const braceGroupMatcher = compileGlobMatcher("src/app/{(auth),(shop)}/**");
+    expect(braceGroupMatcher("src/app/(auth)/a.ts")).toBe(true);
+    expect(braceGroupMatcher("src/app/(shop)/b.ts")).toBe(true);
+    expect(braceGroupMatcher("src/app/auth/a.ts")).toBe(false);
+
+    const interceptSameMatcher = compileGlobMatcher("src/app/@modal/(.)photo/[id]/**");
+    expect(interceptSameMatcher("src/app/@modal/(.)photo/[id]/page.tsx")).toBe(true);
+    expect(interceptSameMatcher("src/app/@modal/photo/[id]/page.tsx")).toBe(false);
+
+    expect(compileGlobMatcher("src/app/(..)settings/**")("src/app/(..)settings/page.tsx")).toBe(true);
+    expect(compileGlobMatcher("src/app/(..)(..)root/**")("src/app/(..)(..)root/page.tsx")).toBe(true);
+    expect(compileGlobMatcher("src/app/(...)modal/**")("src/app/(...)modal/page.tsx")).toBe(true);
+
+    expect(escapeUnambiguousNextSegments("src/**/[abc].ts")).toBe("src/**/[abc].ts");
+    expect(escapeNextRouteSegments("src/**/[ab-z].ts")).toBe("src/**/[ab-z].ts");
+    expect(escapeNextRouteSegments("src/app/{(auth),(shop)}/[id]/page.tsx")).toBe(
+      "src/app/{\\(auth\\),\\(shop\\)}/\\[id\\]/page.tsx"
+    );
+
+    const negatedBraceMatcher = compileGlobMatcher("!{app/(auth)/**,lib/**}");
+    expect(negatedBraceMatcher("app/(auth)/x.ts")).toBe(false);
+    expect(negatedBraceMatcher("lib/a.ts")).toBe(false);
+    expect(negatedBraceMatcher("src/x.ts")).toBe(true);
   });
 });

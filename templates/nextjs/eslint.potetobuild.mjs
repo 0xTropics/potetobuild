@@ -9,7 +9,7 @@ const eslintConfig = defineConfig([
   ...createPotetoBuildConfig({
     banTimers: true,
     banUseEffect: false,
-    allowTimersInFiles: ["src/verify/**"],
+    allowTimersInFiles: [".verify/**"],
     strictComments: false,
   }),
   globalIgnores([

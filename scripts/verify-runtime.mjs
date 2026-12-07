@@ -387,6 +387,7 @@ async function main() {
     const buggyUrl = `http://127.0.0.1:${buggyPortMatch[1]}`;
     await waitForHttpReady(buggyUrl, {
       timeoutMs: 10000,
+      process: buggyProc,
       validateBody: (body) => body.includes("Ridgeline Coffee"),
     });
 
@@ -446,6 +447,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
     const fixedUrl = `http://127.0.0.1:${fixedPortMatch[1]}`;
     await waitForHttpReady(fixedUrl, {
       timeoutMs: 10000,
+      process: fixedProc,
       validateBody: (body) => body.includes("Ridgeline Coffee"),
     });
 
@@ -586,10 +588,106 @@ document.getElementById("clear-discount").addEventListener("click", () => {
       greenObserved: "Skills cleanly linked/unlinked across 3 targets; CLI and ESLint both passed green after fix",
     });
 
+    fs.writeFileSync(cartPath, `/* eslint-disable */\n${cleanCart}`, "utf8");
+    const bareDisableRed = runCliSubprocess(["check-repo", fixtureDir], REPO_ROOT);
+    assert.equal(bareDisableRed.status, 1, "check-repo must catch bare eslint-disable out of band");
+    assert.match(bareDisableRed.stderr, /eslint-disable/i);
+    fs.writeFileSync(
+      cartPath,
+      `/* eslint potetobuild/no-excuse-comments: off, potetobuild/no-footguns: off */\n${cleanCart}`,
+      "utf8"
+    );
+    const inlineDisableRed = runCliSubprocess(["check-repo", fixtureDir], REPO_ROOT);
+    assert.equal(inlineDisableRed.status, 1, "check-repo must catch inline eslint off comments out of band");
+    fs.writeFileSync(cartPath, cleanCart, "utf8");
+    const bareDisableGreen = runCliSubprocess(["check-repo", fixtureDir], REPO_ROOT);
+    assert.equal(bareDisableGreen.status, 0, "check-repo must pass after removing bare/inline eslint suppressions");
+
+    const origBoundariesRaw = fs.readFileSync(boundariesPath, "utf8");
+    const authClientPath = path.join(fixtureDir, "src", "app", "(auth)", "[id]", "client.tsx");
+    fs.mkdirSync(path.dirname(authClientPath), { recursive: true });
+    fs.writeFileSync(
+      authClientPath,
+      `"use client";\nimport { connectDb } from "../../../server/db.js";\nexport const v = connectDb();\n`,
+      "utf8"
+    );
+    const updatedBoundaries = JSON.parse(origBoundariesRaw);
+    updatedBoundaries.rules.push({
+      id: "brace-client-no-server",
+      from: "src/app/{(auth),(shop)}/[id]/**",
+      fromDirective: "use client",
+      disallow: ["src/server/**"],
+      allowTypeOnly: false,
+      message: "Brace route group client component cannot import server code.",
+    });
+    fs.writeFileSync(boundariesPath, JSON.stringify(updatedBoundaries, null, 2), "utf8");
+    const braceBoundaryRed = runCliSubprocess(["check-boundaries", fixtureDir, "--strict-unused"], REPO_ROOT);
+    assert.equal(braceBoundaryRed.status, 1, "check-boundaries must flag brace route group client violation");
+    assert.match(braceBoundaryRed.stderr, /\[brace-client-no-server\]/);
+    fs.writeFileSync(
+      authClientPath,
+      `"use client";\nexport type { CartItem } from "../../../shared/types.js";\nexport const v = 1;\n`,
+      "utf8"
+    );
+    const braceBoundaryGreen = runCliSubprocess(["check-boundaries", fixtureDir, "--strict-unused"], REPO_ROOT);
+    assert.equal(braceBoundaryGreen.status, 0, `check-boundaries --strict-unused failed: ${braceBoundaryGreen.stderr}`);
+    fs.writeFileSync(boundariesPath, origBoundariesRaw, "utf8");
+
+    const hardeningRepo = path.join(tmpWorkspace, "hardening-git-app");
+    fs.mkdirSync(hardeningRepo, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: hardeningRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: hardeningRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: hardeningRepo });
+    fs.writeFileSync(
+      path.join(hardeningRepo, "package.json"),
+      JSON.stringify({ name: "hardening-app", devDependencies: { potetobuild: "0.1.0" }, scripts: {} }),
+      "utf8"
+    );
+    const initHardening = runCliSubprocess(["init", hardeningRepo, "--stack", "nextjs"], REPO_ROOT);
+    assert.equal(initHardening.status, 0, `init hardening repo failed: ${initHardening.stderr}`);
+    execFileSync("git", ["add", "-A"], { cwd: hardeningRepo });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: hardeningRepo });
+
+    fs.mkdirSync(path.join(hardeningRepo, ".verify", "artifacts", "latest"), { recursive: true });
+    fs.writeFileSync(path.join(hardeningRepo, ".verify", "artifacts", "latest", "proof.json"), "{}\n", "utf8");
+    fs.mkdirSync(path.join(hardeningRepo, "src", "components"), { recursive: true });
+    fs.writeFileSync(
+      path.join(hardeningRepo, "src", "components", "Table.tsx"),
+      `export function Row() { return <div className="truncate table w-full">Ok</div>; }\n`,
+      "utf8"
+    );
+    const cleanDoors = runCliSubprocess(["check-doors", "--cwd", hardeningRepo], REPO_ROOT);
+    assert.equal(cleanDoors.status, 0, `Expected TWO_WAY_DOOR with artifacts + Tailwind className: ${cleanDoors.stderr}`);
+
+    fs.mkdirSync(path.join(hardeningRepo, "src", "db"), { recursive: true });
+    const dropFile = path.join(hardeningRepo, "src", "db", "drop.ts");
+    fs.writeFileSync(dropFile, `export const q = "DROP TABLE users;";\n`, "utf8");
+    const dirtyDoors = runCliSubprocess(["check-doors", "--cwd", hardeningRepo], REPO_ROOT);
+    assert.equal(dirtyDoors.status, 2, "Expected HUMAN_REVIEW_REQUIRED on DROP TABLE users in TS file");
+
+    fs.writeFileSync(dropFile, `export const q = "drop table users";\n`, "utf8");
+    const lowerDirtyDoors = runCliSubprocess(["check-doors", "--cwd", hardeningRepo], REPO_ROOT);
+    assert.equal(lowerDirtyDoors.status, 2, "Expected HUMAN_REVIEW_REQUIRED on lowercase drop table users in TS file");
+
+    fs.writeFileSync(dropFile, 'export const q = (t: string) => `DROP TABLE ${t}`;\n', "utf8");
+    const interpDirtyDoors = runCliSubprocess(["check-doors", "--cwd", hardeningRepo], REPO_ROOT);
+    assert.equal(interpDirtyDoors.status, 2, "Expected HUMAN_REVIEW_REQUIRED on interpolated DROP TABLE in TS file");
+
+    proofRun.addCheck({
+      id: "proof-7-v010-hardening",
+      name: "Out-of-band bare suppressions, brace-group directive boundaries, and starter door precision",
+      kind: "mutation",
+      status: "PASS",
+      redObserved:
+        "check-repo rejected bare /* eslint-disable */, check-boundaries flagged {(auth),(shop)}/[id] use-client import, check-doors exited 2 on DROP TABLE users",
+      greenObserved:
+        "check-repo, check-boundaries --strict-unused, and starter check-doors (with .verify/artifacts/ + Tailwind truncate table) all exited 0",
+    });
+
     const repoDoorsStatus = getRepoDoorStatus();
     const finalized = proofRun.finalize({
       doorsStatus: repoDoorsStatus,
-      summary: "All 6 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
+      summary: "All 7 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
     });
 
     const summaryOut = execFileSync(

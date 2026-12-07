@@ -18,7 +18,7 @@
 
 ## Feature: Runtime Harness and Proof Bundle (`verify:runtime` and `proof-summary`)
 - **Reach:** Run `npm run verify:runtime` followed by `node dist/cli/index.js proof-summary --run-dir .verify/artifacts/latest`
-- **Proof:** Executes 6 red-to-green mutation proofs against a live fixture HTTP app in headless Chromium, tears down spawned processes, and writes non-empty `proof.json`, `proof.md`, and PNG screenshots in `.verify/artifacts/latest/`.
+- **Proof:** Executes 7 red-to-green mutation proofs against a live fixture HTTP app in headless Chromium, tears down spawned processes, and writes non-empty `proof.json`, `proof.md`, and PNG screenshots in `.verify/artifacts/latest/`.
 
 ## Feature: Opt-In T3 Skill Installer (`install-skills`)
 - **Reach:** Run `node dist/cli/index.js install-skills --target all --home <dir>` and `--uninstall`
