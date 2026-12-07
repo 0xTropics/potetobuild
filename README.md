@@ -1,57 +1,129 @@
 # potetobuild
 
-A verification harness and opt-in PR workflow kit for TypeScript, React, Next.js, and T3 Code.
+A practical toolkit that puts the core ideas from Lauren Tan's (`poteto`'s) talk [*"All Code Is Slop (Except Mine)"*](https://www.youtube.com/watch?v=O_zcc6Xl12g) into any TypeScript, React, or Next.js codebase — designed so you can trust what AI agents build even if you don't read every line of code yourself.
 
-- [Part 1: How It Works (Plain English)](#part-1-how-it-works-plain-english)
-- [Part 2: How It Works (Technical Architecture)](#part-2-how-it-works-technical-architecture)
+- [Part 1: Plain-English Guide (For Builders)](#part-1-plain-english-guide-for-builders)
+- [Getting Started (Let Your Agent Do the Setup)](#getting-started-let-your-agent-do-the-setup)
+- [What It Covers Today (and What It Doesn't Yet)](#what-it-covers-today-and-what-it-doesnt-yet)
+- [Part 2: Technical Architecture](#part-2-technical-architecture)
 - [CLI Reference](#cli-reference)
-- [Quickstart (Existing Repo)](#quickstart-existing-repo)
 - [Self-Verification](#self-verification)
 
 ---
 
-## Part 1: How It Works (Plain English)
+## Part 1: Plain-English Guide (For Builders)
 
-### Why it exists
+### The core idea (from poteto's talk)
 
-Coding agents can make a feature compile and pass unit tests while still leaving behind broken screens, modules wired in the wrong direction (such as client UI importing server secrets), `setTimeout` timing band-aids hidden behind soothing comments, or silent edits to risky files like database migrations, billing logic, and CI workflows.
+AI coding agents can make code finish building and pass quick checks while still breaking real pages, wiring server secrets into browser code, adding quick-fix patches instead of solving bugs, or changing sensitive files like billing or logins without asking.
 
-Long rules pasted into system prompts tend to be forgotten as conversations grow. `potetobuild` moves those rules out of prose and into checks that actually run in the repository.
+Writing longer and longer instructions into prompt files doesn't reliably stop this — agents forget long prose rules or write comments explaining why they skipped them. In *"All Code Is Slop (Except Mine)"*, poteto argues that reliability comes from investing in the **project's environment**, not from reviewing more AI code line by line:
 
-### The two halves
+1. **Treat your codebase like a garden:** Agents copy whatever already sits in your project. If one agent leaves a sloppy shortcut ("weed"), the next agent copies it until shortcuts spread everywhere. Keep the project clean and block bad patterns at the door.
+2. **Build an Inverted Trust Pyramid:** Put most of your trust in automatic guardrails built into the project itself, and keep written prose instructions short and reserved for judgment calls:
 
-`potetobuild` splits agent safety into two parts:
+```text
+  \   4. Short On-Demand Instructions   /  <- Short AGENTS.md + opt-in skills
+   \   3. Real-World Behavior Proof    /   <- App actually runs; Proof Bundle saved
+    \   2. Automatic Checks & Rules   /    <- Boundaries, footgun & comment checks, tests
+     \   1. Clean Project Layout     /     <- Separate browser vs server folders
+```
 
-1. **Repo guardrails (always deterministic, run locally and in CI)**
-   - **Boundary rules (`.verify/boundaries.json`)**: state which folders may not import which other folders (for example, client components cannot import server-only modules).
-   - **Code-quality lint (`potetobuild/eslint`)**: blocks raw timers (`setTimeout`, `setInterval`, etc.) in product code, bans excuse comments and unexplained lint/type suppressions, and flags disallowed cross-boundary imports in real time.
-   - **Plain-English Feature Map (`.verify/feature-map.md`)**: lists the real user-facing flows, how a user reaches each one, and how runtime verification proves it works.
-   - **Runtime proof harness (`.verify/runtime.mjs`)**: boots the real app or CLI, exercises it end to end (HTTP, subprocesses, browser checks), shuts down spawned processes cleanly, and saves a Proof Bundle (logs, screenshots, and JSON report) at `.verify/artifacts/latest/proof.md`.
-   - **One-way-door PR check (`.verify/one-way-doors.yml` + `.github/workflows/potetobuild-ci.yml`)**: inspects pull request diffs for irreversible or high-blast-radius changes (auth, billing, schema migrations, lockfiles, CI configs) and blocks merge unless a human adds the `one-way-door-approved` label.
+3. **Review proof instead of reading raw code:** Instead of trying to audit hundreds of lines of unfamiliar code, check three simple questions: Did the automatic guardrails pass? Does the Proof Bundle show the real app doing what the feature map promises? Did the change touch anything hard to undo?
+4. **Lock every fix in place:** Never just tell an agent "don't do that again" in chat — turn every correction into a permanent rule or automated check so the mistake cannot silently return later.
 
-2. **Five opt-in workflow skills (`skills/`, `disable-model-invocation: true`)**
-   - Because all five skills disable automatic model invocation, they cost zero prompt context on normal tasks and run only when you invoke them:
-     - `pb-bootstrap`: sets up `.verify/`, ESLint config, PR template, CI workflow, `AGENTS.md` / `CLAUDE.md`, and an initial working runtime proof in a repository.
-     - `pb-verify`: classifies whether changes touch a one-way door, runs all static checks, runs runtime verification, and validates `.verify/artifacts/latest/proof.md`.
-     - `pb-grade`: sends the diff and Proof Bundle to a fresh reviewer agent from a different model family with zero builder conversation history so the builder does not grade its own work.
-     - `pb-ratchet`: converts any human correction or escaped bug into a permanent boundary rule, lint rule, unit test, or runtime check proven red-to-green.
-     - `pb-no-comments`: strips stale narration or excuse comments and fixes the shortcut they were hiding.
+### What `potetobuild` puts in your project
 
-### How a typical change flows
+When set up in a repository, `potetobuild` adds concrete guardrails that run automatically on every check:
 
-1. **Set up once (`pb-bootstrap` / `potetobuild init`)**: adds `.verify/` configs, CI workflow, PR template, lean `AGENTS.md`, `CLAUDE.md`, and `eslint.potetobuild.mjs`.
-2. **Write code with fast feedback**: while editing, `potetobuild/eslint` catches wrong-direction imports, raw timer hacks, and excuse comments immediately.
-3. **Prove it works (`pb-verify`)**: runs `npm run verify:static` (typecheck, build, lint, repo structure check, boundary check, tests) and `npm run verify:runtime` to verify real user behavior and write `.verify/artifacts/latest/proof.md`.
-4. **Independent review (`pb-grade`)**: dispatches a separate read-only reviewer on a clean context against the diff and Proof Bundle.
-5. **Open PR and ratchet**: GitHub Actions checks lockfiles/CI changes and one-way-door rules evaluated from the base branch (`origin/${BASE_REF}`), blocks `HUMAN_REVIEW_REQUIRED` PRs without `one-way-door-approved`, and lets you lock any escaped mistake into permanent checks with `pb-ratchet`.
+- **Strict separation between folders (`.verify/boundaries.json`):** Stops an agent from accidentally pulling server-only keys, database code, or internal helpers into browser pages (and vice versa).
+- **Automatic code hygiene (`potetobuild/eslint`):** Blocks fragile timing workarounds in product code, rejects excuse or stale filler comments, and stops agents from muting warnings without an explicit constraint reason.
+- **Plain-English feature map (`.verify/feature-map.md`):** Lists what your app actually does from a user's point of view — how someone clicks to each feature and what must happen for it to count as working — so both you and your AI share clear names instead of guessing.
+- **Runnable Proof Bundle (`.verify/runtime.mjs` -> `.verify/artifacts/latest/proof.md`):** Starts your app or tool, exercises real user flows (such as clicking through pages in a real browser or running commands), shuts everything down cleanly, and writes a saved summary (`proof.md`) backed by real logs or screenshots.
+- **"Stop and ask me" safety pauses (`.verify/one-way-doors.yml` + GitHub workflow):** Watches for changes that are risky or hard to reverse — authentication, payments/billing, database changes, package lockfiles, or deploy workflows — and blocks merging on GitHub until a human explicitly adds the `one-way-door-approved` label.
+
+### The 5 on-demand agent commands
+
+Instead of forcing heavy background prompts onto every small edit, `potetobuild` provides five opt-in skills (`skills/`). They stay completely out of the way until you ask your agent to run one:
+
+| Command | When you use it | What your agent does for you |
+| --- | --- | --- |
+| `pb-bootstrap` | Once when setting up a repo | Reads your project, sets up boundaries/doors/CI, writes a real plain-English feature map and proof runner, and checks everything passes |
+| `pb-verify` | Right after finishing a feature or fix | Checks whether risky files were touched, runs all static checks, runs the live app proof, and verifies `proof.md` |
+| `pb-grade` | Before merging an important change | Sends the diff and Proof Bundle to a fresh reviewer model with zero memory of building it, so an agent never grades its own work |
+| `pb-ratchet` | Whenever you catch a bug or mistake | Turns your feedback into a permanent rule or check, proves the new check catches the bug, and sweeps matching shortcuts out of the codebase |
+| `pb-no-comments` | To tidy up after fast iteration | Removes stale narration or excuse comments and fixes any shortcuts those comments were hiding |
 
 ---
 
-## Part 2: How It Works (Technical Architecture)
+## Getting Started (Let Your Agent Do the Setup)
+
+### Recommended path (agent-driven setup)
+
+If you prefer not to edit boundary configs or test scripts by hand, install the skills once and let your coding agent run the setup:
+
+1. **Install the skills on your machine (one time):**
+
+```bash
+git clone https://github.com/0xTropics/potetobuild.git
+cd potetobuild
+npm install && npm run build
+node dist/cli/index.js install-skills --target all --dry-run
+node dist/cli/index.js install-skills --target all
+```
+
+2. **Add `potetobuild` to your project's dev tools:**
+
+```bash
+npm install -D github:0xTropics/potetobuild
+```
+
+3. **Ask your agent to bootstrap the repo:** tell your AI assistant in T3 Code (or Claude Code / Antigravity):
+
+> Run `pb-bootstrap` on this repo.
+
+Your agent inspects the project, sets up `.verify/` guardrails, wires lint and CI checks, fills in `.verify/feature-map.md` and `.verify/runtime.mjs` tailored to your app, and runs them end to end before reporting back.
+
+4. **Review the two human files:** open `.verify/feature-map.md` (does it list the user flows you care about in plain English?) and `.verify/one-way-doors.yml` (does it cover payments, logins, database changes, or other areas where you want an explicit pause?).
+
+5. **Whenever you finish a feature or want a double-check:** ask your agent to run `pb-verify`, then `pb-grade` for an independent second opinion.
+
+<details>
+<summary>Manual CLI setup (for developers)</summary>
+
+Preview and scaffold config files directly without an agent:
+
+```bash
+npx potetobuild init . --stack nextjs --dry-run
+npx potetobuild init . --stack nextjs
+```
+
+Note: Starter `.verify/feature-map.md`, `.verify/boundaries.json`, and `.verify/runtime.mjs` files are intentionally strict unconfigured templates — tailor them to your repository before running `check-boundaries --strict-unused`, `check-repo`, or `verify:runtime`.
+
+</details>
+
+---
+
+## What It Covers Today (and What It Doesn't Yet)
+
+To be clear about current boundaries and scope:
+
+- **What `potetobuild` delivers today (the inner-loop trust foundation):**
+  - Enforced module boundaries, raw-timer/hook footgun rules, excuse-comment elimination, a `<= 120`-line `AGENTS.md` cap, user-perspective Feature Maps, runnable Proof Bundles, and the `pb-ratchet` loop — directly implementing Layers 1–4 of poteto's talk.
+  - Added guardrails for solo or less-technical owners: one-way-door PR checks (with `one-way-door-approved` gating in GitHub Actions) and fresh cross-model grading (`pb-grade`).
+- **What is not built in `v0.1.x`:**
+  - **Formal verification & UI fuzzing:** poteto's talk mentions experimenting with TLA+, Lean, and Bombadil UI property fuzzing; `potetobuild` focuses on deterministic lint, boundary, test, and scripted runtime checks.
+  - **Autonomous merge factory (outer loop):** poteto explicitly notes that auto-fuzzing every release, auto-opening fix PRs, and auto-merging only come *after* the inner loop stops generating slop. `potetobuild` stops at verification and PR gating; its starter CI workflow runs one-way-door classification and `verify:static` (not `verify:runtime` or screenshot uploads).
+  - **Visual user-flow state-chart skill (`state-chart`):** not yet included.
+  - **Stack & harness assumptions:** built around TypeScript/JavaScript + npm + ESLint 9 flat config. All CLI checks and four skills (`pb-bootstrap`, `pb-verify`, `pb-ratchet`, `pb-no-comments`) work across any harness, while `pb-grade` currently dispatches T3 Code's `delegate_task` tool.
+
+---
+
+## Part 2: Technical Architecture
 
 ### Package layout and self-enforced layers
 
-`potetobuild` enforces its own architecture in [`.verify/boundaries.json`](.verify/boundaries.json) via `potetobuild check-boundaries . --strict-unused`:
+`potetobuild` enforces its own module boundaries in [`.verify/boundaries.json`](.verify/boundaries.json) via `potetobuild check-boundaries . --strict-unused`:
 
 ```text
   src/cli/index.ts        (bin: potetobuild)
@@ -113,7 +185,7 @@ Long rules pasted into system prompts tend to be forgotten as conversations grow
   2. Extracts `origin/${BASE_REF}:.verify/one-way-doors.yml` (falling back to `.verify/one-way-doors.yml` if newly added), runs `check-doors --base origin/${BASE_REF}`, blocks `HUMAN_REVIEW_REQUIRED` (exit `2`) without `one-way-door-approved`, and then runs `npm run verify:static`.
 
 #### 6. Skill Installer (`src/core/skills.ts`)
-- `installSkills` validates each `skills/<name>/SKILL.md` and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`.
+- `installSkills` validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`.
 
 ---
 
@@ -129,32 +201,6 @@ potetobuild install-skills [--target claude|antigravity|cursor|all] [--home <dir
 ```
 
 Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED`, `1` = error.
-
----
-
-## Quickstart (Existing Repo)
-
-1. Install `potetobuild` as a local or git `devDependency` so CLI commands, CI, and `potetobuild/eslint` resolve in clean environments:
-
-```bash
-npm install -D github:0xTropics/potetobuild
-```
-
-2. Preview and scaffold `.verify/`, `AGENTS.md`, `CLAUDE.md`, PR template, CI workflow, `.gitignore` entry, and `package.json` scripts (`--stack nextjs`, `node`, or `generic`):
-
-```bash
-npx potetobuild init . --stack nextjs --dry-run
-npx potetobuild init . --stack nextjs
-```
-
-Note: Starter `.verify/feature-map.md`, `.verify/boundaries.json`, and `.verify/runtime.mjs` files are intentionally strict unconfigured templates — tailor them to your repository before running `check-boundaries --strict-unused`, `check-repo`, or `verify:runtime`.
-
-3. Preview and symlink the opt-in T3 Code skills across supported harnesses:
-
-```bash
-npx potetobuild install-skills --target all --dry-run
-npx potetobuild install-skills --target all
-```
 
 ---
 
