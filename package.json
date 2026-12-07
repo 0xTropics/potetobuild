@@ -1,6 +1,6 @@
 {
   "name": "potetobuild",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "private": true,
   "bin": {
@@ -20,7 +20,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check:repo": "node dist/cli/index.js check-repo .",
-    "check:boundaries": "node dist/cli/index.js check-boundaries .",
+    "check:boundaries": "node dist/cli/index.js check-boundaries . --strict-unused",
     "check:doors": "node dist/cli/index.js check-doors",
     "verify:static": "npm run typecheck && npm run build && npm run lint && npm run check:repo && npm run check:boundaries && npm test",
     "verify:runtime": "node scripts/verify-runtime.mjs",

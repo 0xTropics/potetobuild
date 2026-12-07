@@ -347,5 +347,132 @@ describe("potetobuild ESLint rules", () => {
       });
       expect(res?.messages.some((m) => m.ruleId === "potetobuild/no-excuse-comments")).toBe(true);
     }
+
+    const scopedIgnoresEslint = new ESLint({
+      cwd: dir,
+      overrideConfigFile: true,
+      overrideConfig: [
+        {
+          files: ["**/*.ts"],
+          languageOptions: { parser: tseslint.parser },
+          rules: { "no-console": "error" },
+        },
+        ...createPotetoBuildConfig({
+          rootDir: dir,
+          ignores: ["src/ignored/**"],
+        }),
+      ],
+    });
+    const [ignoredFileRes] = await scopedIgnoresEslint.lintText(
+      `console.log(1);\nsetTimeout(() => {}, 1);\n`,
+      { filePath: path.join(dir, "src/ignored/timer.ts") }
+    );
+    expect(ignoredFileRes?.messages.map((m) => m.ruleId)).toEqual(["no-console"]);
+
+    fs.writeFileSync(
+      path.join(dir, "tsconfig.json"),
+      JSON.stringify({ files: [], references: [{ path: "./tsconfig.web.json" }] })
+    );
+    fs.writeFileSync(
+      path.join(dir, "tsconfig.web.json"),
+      JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@web/*": ["./src/server/*"] } } })
+    );
+    fs.mkdirSync(path.join(dir, "mobile", "src", "lib"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "mobile", "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@/*": ["./src/*"] } } })
+    );
+    fs.writeFileSync(path.join(dir, "mobile", "src", "lib", "local.ts"), "export const ok = 1;\n");
+    fs.mkdirSync(path.join(dir, "src", "server"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src", "server", "secret.ts"), "export const secret = 1;\n");
+
+    const multiTsEslint = new ESLint({
+      cwd: dir,
+      overrideConfigFile: true,
+      overrideConfig: [
+        {
+          files: ["**/*.ts"],
+          languageOptions: { parser: tseslint.parser },
+        },
+        ...createPotetoBuildConfig({
+          rootDir: dir,
+          boundaries: [
+            {
+              id: "ui-no-server",
+              from: "src/client/**",
+              disallow: ["src/server/**"],
+              message: "No server import",
+            },
+            {
+              id: "mobile-no-root-src",
+              from: "mobile/**",
+              disallow: ["src/**"],
+              message: "Mobile uses its own alias",
+            },
+          ],
+        }),
+      ],
+    });
+
+    const [webRefViolation] = await multiTsEslint.lintText(
+      `import { secret } from "@web/secret";\nexport const s = secret;\n`,
+      { filePath: path.join(dir, "src/client/view.ts") }
+    );
+    expect(webRefViolation?.messages.map((m) => m.ruleId)).toEqual(["potetobuild/no-cross-boundary-imports"]);
+
+    const [mobileAliasOk] = await multiTsEslint.lintText(
+      `import { ok } from "@/lib/local";\nexport const m = ok;\n`,
+      { filePath: path.join(dir, "mobile/src/app.ts") }
+    );
+    expect(mobileAliasOk?.messages ?? []).toEqual([]);
+  });
+
+  it("invalidates cached tsconfig aliases when a previously missing referenced tsconfig is created", async () => {
+    const dir = makeTempDir();
+    fs.writeFileSync(
+      path.join(dir, "tsconfig.json"),
+      JSON.stringify({ files: [], references: [{ path: "./tsconfig.late.json" }] })
+    );
+    fs.mkdirSync(path.join(dir, "src", "server"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src", "server", "secret.ts"), "export const secret = 1;\n");
+
+    const eslint = new ESLint({
+      cwd: dir,
+      overrideConfigFile: true,
+      overrideConfig: [
+        {
+          files: ["**/*.ts"],
+          languageOptions: { parser: tseslint.parser },
+        },
+        ...createPotetoBuildConfig({
+          rootDir: dir,
+          boundaries: [
+            {
+              id: "ui-no-server",
+              from: "src/client/**",
+              disallow: ["src/server/**"],
+              message: "No server import",
+            },
+          ],
+        }),
+      ],
+    });
+
+    const [before] = await eslint.lintText(
+      `import { secret } from "@late/secret";\nexport const s = secret;\n`,
+      { filePath: path.join(dir, "src/client/view.ts") }
+    );
+    expect(before?.messages ?? []).toEqual([]);
+
+    fs.writeFileSync(
+      path.join(dir, "tsconfig.late.json"),
+      JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@late/*": ["./src/server/*"] } } })
+    );
+
+    const [after] = await eslint.lintText(
+      `import { secret } from "@late/secret";\nexport const s = secret;\n`,
+      { filePath: path.join(dir, "src/client/view.ts") }
+    );
+    expect(after?.messages.map((m) => m.ruleId)).toEqual(["potetobuild/no-cross-boundary-imports"]);
   });
 });

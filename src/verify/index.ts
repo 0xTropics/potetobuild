@@ -13,6 +13,7 @@ import {
 export interface ManagedProcessOptions {
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  inheritEnv?: boolean;
   logFile: string;
 }
 
@@ -59,9 +60,24 @@ export function startManagedProcess(
     (fs.constants.O_NOFOLLOW ?? 0);
   const logFd = fs.openSync(absLogFile, openFlags, 0o644);
 
+  let spawnEnv: NodeJS.ProcessEnv;
+  if (options.inheritEnv === false || options.env) {
+    const baseEnv: NodeJS.ProcessEnv = options.inheritEnv === false ? {} : { ...process.env };
+    for (const [k, v] of Object.entries(options.env ?? {})) {
+      if (v === undefined) {
+        delete baseEnv[k];
+      } else {
+        baseEnv[k] = v;
+      }
+    }
+    spawnEnv = baseEnv;
+  } else {
+    spawnEnv = process.env;
+  }
+
   const child = spawn(cmd, args, {
     cwd: options.cwd,
-    env: options.env ?? process.env,
+    env: spawnEnv,
     detached: process.platform !== "win32",
     stdio: ["ignore", logFd, logFd],
   });
@@ -392,7 +408,8 @@ export function createProofRun(
     },
 
     finalize(meta = {}) {
-      const overallStatus = checks.length > 0 && checks.every((c) => c.status === "PASS") ? "PASS" : "FAIL";
+      const overallStatus =
+        !checks.some((c) => c.status === "FAIL") && checks.some((c) => c.status === "PASS") ? "PASS" : "FAIL";
       const bundle: ProofBundle = {
         version: 1,
         runId,

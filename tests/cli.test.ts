@@ -49,7 +49,13 @@ describe("potetobuild CLI", () => {
       scripts: Record<string, string>;
     };
     expect(updatedPkg.scripts["check:doors"]).toBe("potetobuild check-doors");
+    expect(updatedPkg.scripts["check:boundaries"]).toBe("potetobuild check-boundaries . --strict-unused");
     expect(updatedPkg.scripts["verify:static"]).toBe("tsc --noEmit");
+    expect(runCli(["check-repo", nodeRepo])).toBe(1);
+    fs.writeFileSync(
+      path.join(nodeRepo, ".verify", "feature-map.md"),
+      `# Feature Map\n\n## Feature: Service Health\n- **Reach:** Call GET /healthz.\n- **Proof:** Returns HTTP 200 OK.\n`
+    );
     expect(runCli(["check-repo", nodeRepo])).toBe(0);
 
     const badPkgRepo = makeTempDir();
@@ -194,9 +200,12 @@ describe("potetobuild CLI", () => {
       cwd: nextRepo,
       encoding: "utf8",
     });
-    expect(starterRun.status).toBe(0);
-    expect(fs.existsSync(path.join(nextRepo, ".verify", "artifacts", "latest", "proof.json"))).toBe(true);
-    expect(runCli(["proof-summary", "--run-dir", path.join(nextRepo, ".verify", "artifacts", "latest")])).toBe(0);
+    expect(starterRun.status).toBe(1);
+    const starterProofPath = path.join(nextRepo, ".verify", "artifacts", "latest", "proof.json");
+    expect(fs.existsSync(starterProofPath)).toBe(true);
+    const starterProof = JSON.parse(fs.readFileSync(starterProofPath, "utf8")) as { overallStatus: string };
+    expect(starterProof.overallStatus).toBe("FAIL");
+    expect(runCli(["proof-summary", "--run-dir", path.join(nextRepo, ".verify", "artifacts", "latest")])).toBe(1);
 
     const dummyTestRepo = makeTempDir("pb-init-dummy-");
     fs.writeFileSync(
@@ -251,8 +260,10 @@ describe("potetobuild CLI", () => {
 
     const deadRuleRepo = makeTempDir("pb-strict-unused-");
     fs.mkdirSync(path.join(deadRuleRepo, "src", "client"), { recursive: true });
+    fs.mkdirSync(path.join(deadRuleRepo, "src", "server"), { recursive: true });
     fs.mkdirSync(path.join(deadRuleRepo, ".verify"), { recursive: true });
     fs.writeFileSync(path.join(deadRuleRepo, "src", "client", "a.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(deadRuleRepo, "src", "server", "db.ts"), "export const db = 1;\n");
     fs.writeFileSync(
       path.join(deadRuleRepo, ".verify", "boundaries.json"),
       JSON.stringify({
@@ -336,6 +347,7 @@ describe("potetobuild CLI", () => {
     expect(fs.readFileSync(path.join(repoWithGitignore, ".gitignore"), "utf8")).toBe("node_modules\n.next");
     expect(dryJson.notes?.some((n) => n.includes("eslint.config.cts"))).toBe(true);
     expect(dryJson.notes?.some((n) => n.includes("github:0xTropics/potetobuild"))).toBe(true);
+    expect(dryJson.notes?.some((n) => n.includes("intentionally strict templates"))).toBe(true);
     expect(dryJson.notes?.some((n) => /`npm install -D potetobuild`/.test(n))).toBe(false);
 
     expect(runCli(["init", repoWithGitignore, "--stack", "nextjs"])).toBe(0);
@@ -403,11 +415,27 @@ describe("potetobuild CLI", () => {
     const nmDir = path.join(installedGitRepo, "node_modules");
     fs.mkdirSync(nmDir, { recursive: true });
     fs.symlinkSync(path.resolve(import.meta.dirname, ".."), path.join(nmDir, "potetobuild"));
-    const runtimeRun = spawnSync(process.execPath, [path.join(installedGitRepo, ".verify", "runtime.mjs")], {
+    const starterRun = spawnSync(process.execPath, [path.join(installedGitRepo, ".verify", "runtime.mjs")], {
       cwd: installedGitRepo,
       encoding: "utf8",
     });
-    expect(runtimeRun.status).toBe(0);
+    expect(starterRun.status).toBe(1);
+    const starterBundle = JSON.parse(
+      fs.readFileSync(path.join(installedGitRepo, ".verify", "artifacts", "latest", "proof.json"), "utf8")
+    ) as { overallStatus: string; doorsStatus?: string; repoName: string };
+    expect(starterBundle.overallStatus).toBe("FAIL");
+    expect(starterBundle.doorsStatus).toBe("TWO_WAY_DOOR");
+    expect(starterBundle.repoName).toBe("installed-app");
+
+    expect(
+      runCli([
+        "check-doors",
+        "--cwd",
+        installedGitRepo,
+        "--files",
+        "src/lib/stripe/client.ts,src/app/api/webhooks/stripe/route.ts,src/lib/billing/plan.ts,next.config.ts",
+      ])
+    ).toBe(2);
 
     fs.writeFileSync(
       path.join(installedGitRepo, "src", "components", "Table.tsx"),
@@ -436,5 +464,53 @@ describe("potetobuild CLI", () => {
       "export function drop(t: string) { return `DROP TABLE ${t}`; }\n"
     );
     expect(runCli(["check-doors", "--cwd", installedGitRepo])).toBe(2);
+  });
+
+  it("handles case-insensitive PR templates, master branches, legacy ESLint, dry-run status names, and AGENTS/Playwright warnings", () => {
+    const legacyRepo = makeTempDir("pb-master-legacy-");
+    execFileSync("git", ["init", "-b", "master"], { cwd: legacyRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: legacyRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: legacyRepo });
+    fs.mkdirSync(path.join(legacyRepo, ".github"), { recursive: true });
+    fs.writeFileSync(path.join(legacyRepo, ".github", "PULL_REQUEST_TEMPLATE.md"), "# Existing PR Template\n");
+    fs.writeFileSync(path.join(legacyRepo, ".eslintrc.json"), JSON.stringify({ root: true }));
+    fs.writeFileSync(path.join(legacyRepo, "next.config.ts"), "export default {};\n");
+    fs.writeFileSync(path.join(legacyRepo, "tsconfig.json"), JSON.stringify({ compilerOptions: {} }));
+    fs.writeFileSync(
+      path.join(legacyRepo, "AGENTS.md"),
+      Array.from({ length: 130 }, (_, i) => `Line ${i + 1}`).join("\n") + "\n"
+    );
+    fs.writeFileSync(
+      path.join(legacyRepo, "package.json"),
+      JSON.stringify({ name: "legacy-next", devDependencies: { potetobuild: "0.1.0", eslint: "^8.57.1" }, scripts: {} })
+    );
+
+    const dryLogs: string[] = [];
+    const drySpy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      dryLogs.push(String(msg));
+    });
+    try {
+      expect(runCli(["init", legacyRepo, "--dry-run", "--json"])).toBe(0);
+    } finally {
+      drySpy.mockRestore();
+    }
+    const dryJson = JSON.parse(dryLogs.join("\n")) as {
+      files: Array<{ file: string; status: string }>;
+      notes?: string[];
+    };
+    expect(dryJson.files.find((f) => f.file === ".verify/boundaries.json")?.status).toBe("would-create");
+    expect(dryJson.files.find((f) => f.file === ".gitignore")?.status).toBe("would-create");
+    expect(dryJson.files.find((f) => f.file === ".github/pull_request_template.md")).toBeUndefined();
+    expect(dryJson.notes?.some((n) => n.includes("PULL_REQUEST_TEMPLATE.md"))).toBe(true);
+    expect(dryJson.notes?.some((n) => /legacy ESLint/i.test(n))).toBe(true);
+    expect(dryJson.notes?.some((n) => /AGENTS\.md has 130 lines/i.test(n))).toBe(true);
+    expect(dryJson.notes?.some((n) => /typecheck/i.test(n))).toBe(true);
+    expect(dryJson.notes?.some((n) => /playwright/i.test(n))).toBe(true);
+
+    expect(runCli(["init", legacyRepo])).toBe(0);
+    expect(fs.existsSync(path.join(legacyRepo, ".github", "pull_request_template.md"))).toBe(false);
+    expect(fs.existsSync(path.join(legacyRepo, "eslint.potetobuild.mjs"))).toBe(false);
+    const ciYml = fs.readFileSync(path.join(legacyRepo, ".github", "workflows", "potetobuild-ci.yml"), "utf8");
+    expect(ciYml).toContain("branches: [master]");
   });
 });

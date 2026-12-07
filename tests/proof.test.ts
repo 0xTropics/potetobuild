@@ -81,5 +81,47 @@ describe("proof bundle validation and rendering", () => {
     expect(md).toContain("Checkout discount");
     expect(md).toContain("TWO_WAY_DOOR");
     expect(md).toContain("..proof.png");
+
+    const skippedWithoutReason: ProofBundle = {
+      ...bundle,
+      checks: [
+        bundle.checks[0]!,
+        { id: "db-suite", name: "Local Postgres suite", kind: "runtime", status: "SKIPPED" },
+      ],
+    };
+    expect(validateProofBundle(skippedWithoutReason, runDir).some((e) => /SKIPPED/i.test(e))).toBe(true);
+
+    const allSkippedPass: ProofBundle = {
+      ...bundle,
+      overallStatus: "PASS",
+      checks: [
+        {
+          id: "db-suite",
+          name: "Local Postgres suite",
+          kind: "runtime",
+          status: "SKIPPED",
+          details: "Docker WSL integration disabled locally",
+        },
+      ],
+    };
+    expect(validateProofBundle(allSkippedPass, runDir).some((e) => /all checks were skipped/i.test(e))).toBe(true);
+
+    const partialSkipped: ProofBundle = {
+      ...bundle,
+      checks: [
+        bundle.checks[0]!,
+        {
+          id: "db-suite",
+          name: "Local Postgres suite",
+          kind: "runtime",
+          status: "SKIPPED",
+          details: "Docker WSL integration disabled locally",
+        },
+      ],
+    };
+    expect(validateProofBundle(partialSkipped, runDir)).toEqual([]);
+    const skippedMd = renderProofMarkdown(partialSkipped);
+    expect(skippedMd).toContain("Skipped Checks:** 1 of 2");
+    expect(skippedMd).toContain("Docker WSL integration disabled locally");
   });
 });

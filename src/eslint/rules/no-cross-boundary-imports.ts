@@ -7,7 +7,8 @@ import {
   type FileDirective,
   type TsconfigPathAliases,
   evaluateFileImportsAgainstRules,
-  loadTsconfigPathAliases,
+  findNearestTsconfig,
+  loadTsconfigPathAliasesWithFiles,
   parseBoundariesConfig,
 } from "../../core/boundaries.js";
 
@@ -22,9 +23,15 @@ interface CachedConfig {
   rules: BoundaryRule[];
 }
 
+interface CachedFileMeta {
+  file: string;
+  exists: boolean;
+  mtimeNs?: bigint;
+  size?: bigint;
+}
+
 interface CachedAliases {
-  mtimeNs: bigint;
-  size: bigint;
+  files: CachedFileMeta[];
   aliases: TsconfigPathAliases;
 }
 
@@ -77,19 +84,49 @@ function loadRulesFromDisk(rootDir: string): BoundaryRule[] {
   return parsed.rules;
 }
 
-function loadAliasesCached(rootDir: string): TsconfigPathAliases {
-  const tsconfigPath = path.join(rootDir, "tsconfig.json");
-  if (!fs.existsSync(tsconfigPath)) {
+function isExistingFile(filePath: string): boolean {
+  return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+}
+
+function isCachedAliasFresh(cached: CachedAliases): boolean {
+  for (const meta of cached.files) {
+    const currentlyExists = isExistingFile(meta.file);
+    if (!meta.exists) {
+      if (currentlyExists) {
+        return false;
+      }
+      continue;
+    }
+    if (!currentlyExists) {
+      return false;
+    }
+    const stat = fs.statSync(meta.file, { bigint: true });
+    if (stat.mtimeNs !== meta.mtimeNs || stat.size !== meta.size) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function loadAliasesForFileCached(rootDir: string, importerRel: string): TsconfigPathAliases {
+  const tsconfigPath = findNearestTsconfig(rootDir, importerRel);
+  if (!tsconfigPath) {
     return { paths: {} };
   }
-  const stat = fs.statSync(tsconfigPath, { bigint: true });
   const cached = aliasesCache.get(tsconfigPath);
-  if (cached && cached.mtimeNs === stat.mtimeNs && cached.size === stat.size) {
+  if (cached && isCachedAliasFresh(cached)) {
     return cached.aliases;
   }
-  const aliases = loadTsconfigPathAliases(rootDir);
-  aliasesCache.set(tsconfigPath, { mtimeNs: stat.mtimeNs, size: stat.size, aliases });
-  return aliases;
+  const result = loadTsconfigPathAliasesWithFiles(rootDir, tsconfigPath);
+  const filesMeta: CachedFileMeta[] = result.files.map((f) => {
+    if (!isExistingFile(f)) {
+      return { file: f, exists: false };
+    }
+    const st = fs.statSync(f, { bigint: true });
+    return { file: f, exists: true, mtimeNs: st.mtimeNs, size: st.size };
+  });
+  aliasesCache.set(tsconfigPath, { files: filesMeta, aliases: result.aliases });
+  return result.aliases;
 }
 
 function isTypeOnlyImportDecl(node: TSImportDecl): boolean {
@@ -188,7 +225,7 @@ export const noCrossBoundaryImportsRule: Rule.RuleModule = {
     if (rules.length === 0) {
       return {};
     }
-    const aliases = loadAliasesCached(rootDir);
+    const aliases = loadAliasesForFileCached(rootDir, importerRel);
     const fileDirective = detectEstreeDirective((context.sourceCode.ast as { body?: unknown[] }).body);
 
     function checkSpecifier(

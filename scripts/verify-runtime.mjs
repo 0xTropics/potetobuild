@@ -279,6 +279,9 @@ async function main() {
     const initRes = runCliSubprocess(["init", fixtureDir, "--stack", "nextjs"], REPO_ROOT);
     assert.equal(initRes.status, 0, `init failed: ${initRes.stderr}`);
 
+    const starterRepoCheck = runCliSubprocess(["check-repo", fixtureDir], REPO_ROOT);
+    assert.equal(starterRepoCheck.status, 1, "check-repo must fail red before replacing starter <fill ...> feature map");
+
     const featureMap = `# Feature Map
 
 ## Feature: Ridgeline Checkout Discount

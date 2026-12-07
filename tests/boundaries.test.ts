@@ -7,6 +7,8 @@ import {
   checkBoundariesWithReport,
   detectFileDirective,
   extractImports,
+  isWorkspaceDisallowGlob,
+  loadTsconfigPathAliases,
   parseBoundariesConfig,
   resolveSpecifierTarget,
 } from "../src/core/boundaries.js";
@@ -348,6 +350,7 @@ describe("boundaries", () => {
   it("emits ruleStats and warnings when a boundary rule matches zero files", () => {
     const dir = makeTempRepo({
       "src/client/view.ts": `export const ok = 1;\n`,
+      "src/server/db.ts": `export const db = 1;\n`,
     });
 
     const config = parseBoundariesConfig(
@@ -373,13 +376,96 @@ describe("boundaries", () => {
 
     const report = checkBoundariesWithReport(dir, config);
     expect(report.violations).toEqual([]);
-    expect(report.checkedFiles).toBe(1);
+    expect(report.checkedFiles).toBe(2);
     expect(report.ruleStats).toEqual([
-      { ruleId: "matched-rule", matchedFiles: 1 },
-      { ruleId: "dead-rule", matchedFiles: 0 },
+      { ruleId: "matched-rule", matchedFiles: 1, matchedDisallowFiles: 1, unmatchedDisallowPatterns: [] },
+      { ruleId: "dead-rule", matchedFiles: 0, matchedDisallowFiles: 1, unmatchedDisallowPatterns: [] },
     ]);
     expect(report.warnings).toHaveLength(1);
     expect(report.warnings[0]).toContain("dead-rule");
+
+    const deadDisallowConfig = parseBoundariesConfig(
+      JSON.stringify({
+        version: 1,
+        include: ["src/**/*.ts"],
+        rules: [
+          {
+            id: "dead-disallow-rule",
+            from: "src/client/**",
+            disallow: ["src/missing-server/**", "stripe", "node:fs", "@prisma/client"],
+            message: "Missing server dir",
+          },
+        ],
+      })
+    );
+    const deadDisallowReport = checkBoundariesWithReport(dir, deadDisallowConfig);
+    expect(deadDisallowReport.ruleStats).toEqual([
+      {
+        ruleId: "dead-disallow-rule",
+        matchedFiles: 1,
+        matchedDisallowFiles: 0,
+        unmatchedDisallowPatterns: ["src/missing-server/**"],
+      },
+    ]);
+    expect(deadDisallowReport.warnings).toEqual([
+      "Boundary rule 'dead-disallow-rule' disallow pattern 'src/missing-server/**' matched 0 workspace files.",
+    ]);
+  });
+
+  it("resolves aliases from tsconfig references and nearest nested tsconfig.json", () => {
+    const dir = makeTempRepo({
+      "tsconfig.json": JSON.stringify({
+        files: [],
+        references: [{ path: "./tsconfig.web.json" }],
+      }),
+      "tsconfig.web.json": JSON.stringify({
+        compilerOptions: {
+          baseUrl: ".",
+          paths: {
+            "@renderer/*": ["./src/renderer/*"],
+          },
+        },
+      }),
+      "src/renderer/ui/App.tsx": `import { db } from "@renderer/main/secret";\nexport const App = db;\n`,
+      "src/renderer/main/secret.ts": `export const db = 1;\n`,
+      "mobile/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          baseUrl: ".",
+          paths: {
+            "@/*": ["./src/*"],
+          },
+        },
+      }),
+      "mobile/src/screens/Home.tsx": `import { session } from "@/lib/session";\nexport const Home = session;\n`,
+      "mobile/src/lib/session.ts": `export const session = "ok";\n`,
+      "src/lib/session.ts": `export const wrongSession = "root";\n`,
+    });
+
+    const config = parseBoundariesConfig(
+      JSON.stringify({
+        version: 1,
+        include: ["src/**/*.{ts,tsx}", "mobile/**/*.{ts,tsx}"],
+        rules: [
+          {
+            id: "ui-no-main",
+            from: "src/renderer/ui/**",
+            disallow: ["src/renderer/main/**"],
+            message: "UI cannot import main",
+          },
+          {
+            id: "mobile-no-root-lib",
+            from: "mobile/**",
+            disallow: ["src/lib/**"],
+            message: "Mobile uses its own alias",
+          },
+        ],
+      })
+    );
+
+    const violations = checkBoundariesInDir(dir, config);
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.ruleId).toBe("ui-no-main");
+    expect(violations[0]?.resolvedTarget).toBe("src/renderer/main/secret.ts");
   });
 
   it("enforces fromDirective strictly on leading directive prologues", () => {
@@ -443,8 +529,8 @@ describe("boundaries", () => {
       "use-client-no-server:src/app/widget.tsx",
     ]);
     expect(report.ruleStats).toEqual([
-      { ruleId: "use-client-no-server", matchedFiles: 1 },
-      { ruleId: "use-server-no-internal", matchedFiles: 1 },
+      { ruleId: "use-client-no-server", matchedFiles: 1, matchedDisallowFiles: 1, unmatchedDisallowPatterns: [] },
+      { ruleId: "use-server-no-internal", matchedFiles: 1, matchedDisallowFiles: 1, unmatchedDisallowPatterns: [] },
     ]);
 
     expect(detectFileDirective(`"use\\x20client";\nimport { x } from "./x";\n`, "a.tsx")).toBeNull();
@@ -492,5 +578,102 @@ describe("boundaries", () => {
     expect(negatedBraceMatcher("app/(auth)/x.ts")).toBe(false);
     expect(negatedBraceMatcher("lib/a.ts")).toBe(false);
     expect(negatedBraceMatcher("src/x.ts")).toBe(true);
+  });
+
+  it("classifies external package globs as external while warning on missing workspace or @/ patterns", () => {
+    const dir = makeTempRepo({
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          baseUrl: ".",
+          paths: { "@/*": ["./src/*"] },
+        },
+      }),
+      "src/client/view.ts": `export const view = 1;\n`,
+      "src/server/db.ts": `export const db = 1;\n`,
+    });
+
+    for (const extPattern of [
+      "stripe/*",
+      "next/**",
+      "chart.js",
+      "lodash.debounce",
+      "socket.io",
+      "@supabase/*",
+      "@prisma/client",
+      "node:fs",
+    ]) {
+      expect(isWorkspaceDisallowGlob(extPattern, dir)).toBe(false);
+    }
+    expect(isWorkspaceDisallowGlob("src/missing-server/**", dir)).toBe(true);
+    expect(isWorkspaceDisallowGlob("@/server/**", dir)).toBe(true);
+
+    const config = parseBoundariesConfig(
+      JSON.stringify({
+        version: 1,
+        include: ["src/**/*.ts"],
+        rules: [
+          {
+            id: "external-vs-workspace",
+            from: "src/client/**",
+            disallow: [
+              "stripe/*",
+              "next/**",
+              "chart.js",
+              "lodash.debounce",
+              "socket.io",
+              "@supabase/*",
+              "@prisma/client",
+              "node:fs",
+              "src/missing-server/**",
+              "@/server/**",
+            ],
+            message: "Keep server and external dependencies separate.",
+          },
+        ],
+      })
+    );
+
+    const report = checkBoundariesWithReport(dir, config);
+    expect(report.ruleStats).toEqual([
+      {
+        ruleId: "external-vs-workspace",
+        matchedFiles: 1,
+        matchedDisallowFiles: 0,
+        unmatchedDisallowPatterns: ["src/missing-server/**", "@/server/**"],
+      },
+    ]);
+    expect(report.warnings).toEqual([
+      "Boundary rule 'external-vs-workspace' disallow pattern 'src/missing-server/**' matched 0 workspace files.",
+      "Boundary rule 'external-vs-workspace' disallow pattern '@/server/**' matched 0 workspace files.",
+    ]);
+  });
+
+  it("does not inherit tsconfig references from an extended base config", () => {
+    const dir = makeTempRepo({
+      "tsconfig.base.json": JSON.stringify({
+        files: [],
+        references: [{ path: "./tsconfig.secret.json" }],
+        compilerOptions: {
+          baseUrl: ".",
+          paths: { "@shared/*": ["./src/shared/*"] },
+        },
+      }),
+      "tsconfig.secret.json": JSON.stringify({
+        compilerOptions: {
+          baseUrl: ".",
+          paths: { "@secret/*": ["./src/server/*"] },
+        },
+      }),
+      "tsconfig.json": JSON.stringify({
+        extends: "./tsconfig.base.json",
+        compilerOptions: {},
+      }),
+      "src/shared/ok.ts": `export const ok = 1;\n`,
+      "src/server/db.ts": `export const db = 1;\n`,
+    });
+
+    const loaded = loadTsconfigPathAliases(dir);
+    expect(loaded.paths["@shared/*"]).toEqual(["src/shared/*"]);
+    expect(loaded.paths["@secret/*"]).toBeUndefined();
   });
 });

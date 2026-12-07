@@ -2,7 +2,7 @@
 
 ## Feature: Scaffold Repo Environment (`init`)
 - **Reach:** Run `node dist/cli/index.js init <dir> --stack nextjs`
-- **Proof:** Creates `.verify/boundaries.json`, `.verify/one-way-doors.yml`, `.verify/feature-map.md`, `.verify/runtime.mjs`, `.github/` templates, `eslint.potetobuild.mjs`, `AGENTS.md`, and `CLAUDE.md` such that `check-repo` exits 0.
+- **Proof:** Creates `.verify/` starters, CI template matching the default branch, `AGENTS.md`, and `CLAUDE.md`; `check-repo` fails until starter feature-map placeholders are replaced and exits 0 once real features are documented.
 
 ## Feature: Directional Module Boundary Gate (`check-boundaries` and ESLint plugin)
 - **Reach:** Run `node dist/cli/index.js check-boundaries <dir>` or `npx eslint` with `potetobuild/eslint`

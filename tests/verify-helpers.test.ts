@@ -270,4 +270,100 @@ console.log("PARENT_STARTED:" + child.pid);
     }
     expect(liveProc.child.listenerCount("exit")).toBe(0);
   });
+
+  it("merges process.env by default in startManagedProcess, supports explicit env removal and inheritEnv: false, and handles SKIPPED checks in createProofRun", async () => {
+    const dir = makeTempDir();
+    const outFile = path.join(dir, "env.txt");
+    process.env.PB_TEST_INHERITED = "from-parent";
+    process.env.PB_TEST_UNSET = "should-be-cleared";
+    try {
+      const mergedProc = startManagedProcess(
+        process.execPath,
+        [
+          "-e",
+          "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ inherited: process.env.PB_TEST_INHERITED, added: process.env.PB_TEST_ADDED, cleared: process.env.PB_TEST_UNSET ?? null }));",
+          outFile,
+        ],
+        {
+          cwd: dir,
+          env: { PB_TEST_ADDED: "from-child", PB_TEST_UNSET: undefined },
+          logFile: path.join(dir, "merged.log"),
+        }
+      );
+      await waitForLogPattern(path.join(dir, "merged.log"), /.*/).catch(() => undefined);
+      const deadline = Date.now() + 3000;
+      while (!mergedProc.exited && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const envData = JSON.parse(fs.readFileSync(outFile, "utf8")) as {
+        inherited: string;
+        added: string;
+        cleared: string | null;
+      };
+      expect(envData).toEqual({ inherited: "from-parent", added: "from-child", cleared: null });
+
+      const isolatedFile = path.join(dir, "isolated.txt");
+      const isolatedProc = startManagedProcess(
+        process.execPath,
+        [
+          "-e",
+          "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ inherited: process.env.PB_TEST_INHERITED ?? null, only: process.env.PB_ONLY }));",
+          isolatedFile,
+        ],
+        {
+          cwd: dir,
+          inheritEnv: false,
+          env: { PB_ONLY: "yes" },
+          logFile: path.join(dir, "isolated.log"),
+        }
+      );
+      const deadline2 = Date.now() + 3000;
+      while (!isolatedProc.exited && Date.now() < deadline2) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const isolatedData = JSON.parse(fs.readFileSync(isolatedFile, "utf8")) as {
+        inherited: string | null;
+        only: string;
+      };
+      expect(isolatedData).toEqual({ inherited: null, only: "yes" });
+
+      const emptyEnvFile = path.join(dir, "empty-env.txt");
+      const emptyEnvProc = startManagedProcess(
+        process.execPath,
+        [
+          "-e",
+          "require('node:fs').writeFileSync(process.argv[1], JSON.stringify(process.env));",
+          emptyEnvFile,
+        ],
+        {
+          cwd: dir,
+          inheritEnv: false,
+          logFile: path.join(dir, "empty-env.log"),
+        }
+      );
+      const deadline3 = Date.now() + 3000;
+      while (!emptyEnvProc.exited && Date.now() < deadline3) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const emptyEnvData = JSON.parse(fs.readFileSync(emptyEnvFile, "utf8")) as Record<string, string>;
+      expect(emptyEnvData.PB_TEST_INHERITED).toBeUndefined();
+      expect(emptyEnvData).toEqual({});
+    } finally {
+      delete process.env.PB_TEST_INHERITED;
+      delete process.env.PB_TEST_UNSET;
+    }
+
+    const baseArtifacts = makeTempDir();
+    const skippedOnlyRun = createProofRun(baseArtifacts, "demo", "skip-only");
+    skippedOnlyRun.saveArtifact("ok.log", "log\n", "Log", "log");
+    skippedOnlyRun.addCheck({
+      id: "gated",
+      name: "Gated check",
+      kind: "runtime",
+      status: "SKIPPED",
+      details: "No local Docker daemon available",
+    });
+    const skipRes = skippedOnlyRun.finalize();
+    expect(skipRes.bundle.overallStatus).toBe("FAIL");
+  });
 });

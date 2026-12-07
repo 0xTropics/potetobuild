@@ -226,13 +226,16 @@ rules:
     description: Auth, billing, verification rules, dependencies, and CI/deploy config are one-way doors
     paths:
       - "**/*stripe*"
+      - "**/*stripe*/**"
       - "**/*billing*"
+      - "**/*billing*/**"
       - ".verify/one-way-doors.yml"
       - ".verify/boundaries.json"
       - ".verify/feature-map.md"
       - ".verify/runtime.mjs"
       - "eslint.potetobuild.mjs"
       - "eslint.config.*"
+      - "next.config.*"
       - ".github/workflows/**"
       - ".npmrc"
       - "package.json"
@@ -248,42 +251,77 @@ function buildStarterFeatureMap(stack: StackKind): string {
   if (stack === "nextjs") {
     return `# Feature Map
 
-## Feature: Primary App Route
-- **Reach:** Start the dev/preview server and navigate to \`/\` in headless Chromium.
-- **Proof:** Page responds HTTP 200 with zero uncaught console errors and primary interactive controls respond as specified.
+## Feature: <fill primary user-facing feature>
+- **Reach:** <fill route, controls, and user steps>
+- **Proof:** <fill expected DOM state, HTTP status, and proof artifact>
 `;
   }
   return `# Feature Map
 
-## Feature: Core Execution Smoke Check
-- **Reach:** Run \`npm run verify:runtime\` from the repository root.
-- **Proof:** Exercised end-to-end execution produces non-empty verification artifacts in \`.verify/artifacts/latest/\`.
+## Feature: <fill core user/CLI workflow>
+- **Reach:** <fill command or entry point and inputs>
+- **Proof:** <fill observable output and proof artifact>
 `;
 }
 
 function buildStarterRuntimeScript(): string {
-  return `import path from "node:path";
+  return `import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { createProofRun } from "potetobuild/verify";
 
-const proofRun = createProofRun(path.resolve(".verify/artifacts"), path.basename(process.cwd()));
+function resolveRepoName() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
+    if (pkg && typeof pkg.name === "string" && pkg.name.trim().length > 0) {
+      return pkg.name.trim();
+    }
+  } catch {
+    // Fall back to directory basename below.
+  }
+  return path.basename(process.cwd());
+}
+
+function resolveDoorsStatus() {
+  const cliPath = path.resolve("node_modules/potetobuild/dist/cli/index.js");
+  if (!fs.existsSync(cliPath)) return undefined;
+  const res = spawnSync(process.execPath, [cliPath, "check-doors", "--cwd", ".", "--json"], {
+    encoding: "utf8",
+  });
+  if (res.status === 0 || res.status === 2) {
+    try {
+      const parsed = JSON.parse(res.stdout);
+      if (parsed.classification === "TWO_WAY_DOOR" || parsed.classification === "HUMAN_REVIEW_REQUIRED") {
+        return parsed.classification;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+const proofRun = createProofRun(path.resolve(".verify/artifacts"), resolveRepoName());
 proofRun.saveArtifact(
   "runtime.log",
-  "Starter runtime harness initialized. Replace .verify/runtime.mjs with real Playwright/HTTP/CLI checks for .verify/feature-map.md.\\n",
+  "Starter runtime harness unconfigured. Implement .verify/feature-map.md flows in .verify/runtime.mjs.\\n",
   "Runtime log",
   "log"
 );
 proofRun.addCheck({
-  id: "starter-smoke",
-  name: "Starter runtime harness initialized",
+  id: "starter-unconfigured",
+  name: "Replace starter runtime harness with real behavioral proofs",
   kind: "runtime",
-  status: "PASS",
-  details: "Artifact log written; extend .verify/runtime.mjs to drive .verify/feature-map.md flows.",
+  status: "FAIL",
+  details: "Untouched starter .verify/runtime.mjs; implement .verify/feature-map.md checks and set status PASS when verified.",
 });
-const { proofMdPath } = proofRun.finalize({
-  doorsStatus: "TWO_WAY_DOOR",
-  summary: "Starter proof bundle written; extend .verify/runtime.mjs to verify real user flows.",
+const doorsStatus = resolveDoorsStatus();
+const { bundle, proofMdPath } = proofRun.finalize({
+  ...(doorsStatus ? { doorsStatus } : {}),
+  summary: "Starter harness is not configured yet; implement .verify/feature-map.md checks in .verify/runtime.mjs.",
 });
-console.log("Starter proof bundle written to", proofMdPath);
+console.error("Starter runtime harness is unconfigured (bundle status:", bundle.overallStatus, "):", proofMdPath);
+process.exitCode = 1;
 `;
 }
 
@@ -291,7 +329,7 @@ function writeFileWithPolicy(
   absPath: string,
   content: string,
   options: { dryRun: boolean; force: boolean }
-): "created" | "overwritten" | "skipped" {
+): "created" | "overwritten" | "would-create" | "would-overwrite" | "skipped" {
   const exists = fs.existsSync(absPath);
   if (exists && !options.force) {
     return "skipped";
@@ -299,8 +337,9 @@ function writeFileWithPolicy(
   if (!options.dryRun) {
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     fs.writeFileSync(absPath, content, "utf8");
+    return exists ? "overwritten" : "created";
   }
-  return exists ? "overwritten" : "created";
+  return exists ? "would-overwrite" : "would-create";
 }
 
 function isDefaultNpmDummyTest(cmd: string): boolean {
@@ -310,6 +349,7 @@ function isDefaultNpmDummyTest(cmd: string): boolean {
 function composeVerifyStaticScript(existingScripts: Record<string, string>): string {
   const parts: string[] = [];
   if (existingScripts.typecheck) parts.push("npm run typecheck");
+  else if (existingScripts["type-check"]) parts.push("npm run type-check");
   if (existingScripts.build) parts.push("npm run build");
   if (existingScripts.lint) parts.push("npm run lint");
   parts.push("npm run check:repo", "npm run check:boundaries");
@@ -317,6 +357,71 @@ function composeVerifyStaticScript(existingScripts: Record<string, string>): str
     parts.push("npm test");
   }
   return parts.join(" && ");
+}
+
+function findExistingCaseInsensitivePrTemplate(targetDir: string): string | null {
+  const ghDir = path.join(targetDir, ".github");
+  if (fs.existsSync(ghDir) && fs.statSync(ghDir).isDirectory()) {
+    for (const entry of fs.readdirSync(ghDir)) {
+      const lower = entry.toLowerCase();
+      if (lower === "pull_request_template.md" && entry !== "pull_request_template.md") {
+        return `.github/${entry}`;
+      }
+      if (lower === "pull_request_template") {
+        return `.github/${entry}`;
+      }
+    }
+  }
+  for (const rootCand of ["PULL_REQUEST_TEMPLATE.md", "pull_request_template.md"]) {
+    if (fs.existsSync(path.join(targetDir, rootCand))) {
+      return rootCand;
+    }
+  }
+  return null;
+}
+
+function findLegacyEslintConfig(targetDir: string): string | null {
+  const candidates = [
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.json",
+    ".eslintrc.yml",
+    ".eslintrc.yaml",
+  ];
+  return candidates.find((file) => fs.existsSync(path.join(targetDir, file))) ?? null;
+}
+
+function detectEslintMajor(deps: Record<string, string>, devDeps: Record<string, string>): number | null {
+  const spec = devDeps.eslint ?? deps.eslint;
+  if (typeof spec !== "string") return null;
+  const match = /(\d+)(?:\.\d+|$)/.exec(spec);
+  return match ? Number.parseInt(match[1]!, 10) : null;
+}
+
+function detectDefaultBranchName(targetDir: string): string {
+  const isValidBranch = (b: string) => /^[A-Za-z0-9._/-]+$/.test(b) && b !== "HEAD";
+  const originHead = runGitText(targetDir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+  if (originHead.ok) {
+    const stripped = originHead.stdout.trim().replace(/^origin\//, "");
+    if (isValidBranch(stripped)) return stripped;
+  }
+  for (const cand of ["origin/main", "main", "origin/master", "master"]) {
+    if (runGitText(targetDir, ["rev-parse", "--verify", "--quiet", `${cand}^{commit}`]).ok) {
+      return cand.replace(/^origin\//, "");
+    }
+  }
+  const headSym = runGitText(targetDir, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (headSym.ok) {
+    const trimmed = headSym.stdout.trim();
+    if (isValidBranch(trimmed)) return trimmed;
+  }
+  const headBranch = runGitText(targetDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (headBranch.ok) {
+    const trimmed = headBranch.stdout.trim();
+    if (isValidBranch(trimmed)) return trimmed;
+  }
+  return "main";
 }
 
 function cmdInit(args: string[]): number {
@@ -339,23 +444,33 @@ function cmdInit(args: string[]): number {
     path.join(pkgRoot, "templates", "github", "pull_request_template.md"),
     "utf8"
   );
-  const ciTemplate = fs.readFileSync(
+  const rawCiTemplate = fs.readFileSync(
     path.join(pkgRoot, "templates", "github", "potetobuild-ci.yml"),
     "utf8"
   );
+  const defaultBranch = detectDefaultBranchName(targetDir);
+  const ciTemplate = rawCiTemplate.replace(/branches:\s*\[main\]/, `branches: [${defaultBranch}]`);
 
+  const notes: string[] = [];
   const planned: Array<{ relPath: string; content: string }> = [
     { relPath: ".verify/boundaries.json", content: `${buildStarterBoundaries(stack)}\n` },
     { relPath: ".verify/one-way-doors.yml", content: buildStarterDoors() },
     { relPath: ".verify/feature-map.md", content: buildStarterFeatureMap(stack) },
     { relPath: ".verify/runtime.mjs", content: buildStarterRuntimeScript() },
-    { relPath: ".github/pull_request_template.md", content: prTemplate },
     { relPath: ".github/workflows/potetobuild-ci.yml", content: ciTemplate },
     { relPath: "AGENTS.md", content: agentsTemplate },
     { relPath: "CLAUDE.md", content: "@AGENTS.md\n" },
   ];
 
-  const notes: string[] = [];
+  const collidingPrTemplate = findExistingCaseInsensitivePrTemplate(targetDir);
+  if (collidingPrTemplate) {
+    notes.push(
+      `Found existing PR template (${collidingPrTemplate}); skipped .github/pull_request_template.md to avoid case-insensitive conflicts.`
+    );
+  } else {
+    planned.push({ relPath: ".github/pull_request_template.md", content: prTemplate });
+  }
+
   const existingEslintConfig = [
     "eslint.config.mjs",
     "eslint.config.js",
@@ -364,20 +479,7 @@ function cmdInit(args: string[]): number {
     "eslint.config.mts",
     "eslint.config.cts",
   ].find((file) => fs.existsSync(path.join(targetDir, file)));
-
-  if (stack === "nextjs" || stack === "node") {
-    if (existingEslintConfig) {
-      notes.push(
-        `Found existing ${existingEslintConfig}; wire createPotetoBuildConfig from 'potetobuild/eslint' directly (skipped eslint.potetobuild.mjs).`
-      );
-    } else {
-      const eslintTemplate = fs.readFileSync(
-        path.join(pkgRoot, "templates", stack, "eslint.potetobuild.mjs"),
-        "utf8"
-      );
-      planned.push({ relPath: "eslint.potetobuild.mjs", content: eslintTemplate });
-    }
-  }
+  const legacyEslintFile = findLegacyEslintConfig(targetDir);
 
   const pkgPath = path.join(targetDir, "package.json");
   let parsedPkg:
@@ -385,10 +487,13 @@ function cmdInit(args: string[]): number {
         scripts?: Record<string, string>;
         dependencies?: Record<string, string>;
         devDependencies?: Record<string, string>;
+        eslintConfig?: unknown;
       })
     | null = null;
   let nextScripts: Record<string, string> | null = null;
   let pkgChanged = false;
+  let deps: Record<string, string> = {};
+  let devDeps: Record<string, string> = {};
   if ((stack === "nextjs" || stack === "node") && fs.existsSync(pkgPath)) {
     const rawPkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as unknown;
     if (!rawPkg || typeof rawPkg !== "object" || Array.isArray(rawPkg)) {
@@ -398,13 +503,13 @@ function cmdInit(args: string[]): number {
       scripts?: Record<string, string>;
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
+      eslintConfig?: unknown;
     };
     if (parsedPkg.scripts !== undefined && (typeof parsedPkg.scripts !== "object" || parsedPkg.scripts === null || Array.isArray(parsedPkg.scripts))) {
       throw new Error(`Invalid package.json at ${pkgPath}: 'scripts' must be an object.`);
     }
-    const deps = parsedPkg.dependencies && typeof parsedPkg.dependencies === "object" ? parsedPkg.dependencies : {};
-    const devDeps =
-      parsedPkg.devDependencies && typeof parsedPkg.devDependencies === "object" ? parsedPkg.devDependencies : {};
+    deps = parsedPkg.dependencies && typeof parsedPkg.dependencies === "object" ? parsedPkg.dependencies : {};
+    devDeps = parsedPkg.devDependencies && typeof parsedPkg.devDependencies === "object" ? parsedPkg.devDependencies : {};
     if (
       !Object.prototype.hasOwnProperty.call(deps, "potetobuild") &&
       !Object.prototype.hasOwnProperty.call(devDeps, "potetobuild")
@@ -415,9 +520,26 @@ function cmdInit(args: string[]): number {
     }
 
     const existingScripts = parsedPkg.scripts ?? {};
+    if (!existingScripts.typecheck && !existingScripts["type-check"] && fs.existsSync(path.join(targetDir, "tsconfig.json"))) {
+      notes.push(
+        "Found tsconfig.json without a 'typecheck' or 'type-check' script; add `'typecheck': 'tsc --noEmit'` so verify:static typechecks the repo."
+      );
+    }
+    if (
+      stack === "nextjs" &&
+      !Object.prototype.hasOwnProperty.call(deps, "playwright") &&
+      !Object.prototype.hasOwnProperty.call(devDeps, "playwright") &&
+      !Object.prototype.hasOwnProperty.call(deps, "@playwright/test") &&
+      !Object.prototype.hasOwnProperty.call(devDeps, "@playwright/test")
+    ) {
+      notes.push(
+        "Neither 'playwright' nor '@playwright/test' is listed in package.json; install one before adding Chromium checks to .verify/runtime.mjs."
+      );
+    }
+
     const desiredScripts: Record<string, string> = {
       "check:doors": "potetobuild check-doors",
-      "check:boundaries": "potetobuild check-boundaries .",
+      "check:boundaries": "potetobuild check-boundaries . --strict-unused",
       "check:repo": "potetobuild check-repo .",
       "verify:runtime": "node .verify/runtime.mjs",
       "verify:static": composeVerifyStaticScript(existingScripts),
@@ -432,11 +554,52 @@ function cmdInit(args: string[]): number {
     }
   }
 
-  const results: Array<{ file: string; status: "created" | "overwritten" | "updated" | "would-update" | "skipped" }> =
-    planned.map((entry) => ({
-      file: entry.relPath,
-      status: writeFileWithPolicy(path.join(targetDir, entry.relPath), entry.content, { dryRun, force }),
-    }));
+  if (stack === "nextjs" || stack === "node") {
+    const eslintMajor = detectEslintMajor(deps, devDeps);
+    const hasLegacyEslint = legacyEslintFile !== null || parsedPkg?.eslintConfig !== undefined || (eslintMajor !== null && eslintMajor < 9);
+    if (existingEslintConfig) {
+      notes.push(
+        `Found existing ${existingEslintConfig}; wire createPotetoBuildConfig from 'potetobuild/eslint' directly (note: createPotetoBuildConfig reuses your existing ESLint parser for TypeScript files; skipped eslint.potetobuild.mjs).`
+      );
+    } else if (hasLegacyEslint) {
+      const reason = legacyEslintFile
+        ? legacyEslintFile
+        : parsedPkg?.eslintConfig !== undefined
+          ? "package.json#eslintConfig"
+          : `eslint@${String(devDeps.eslint ?? deps.eslint)}`;
+      notes.push(
+        `Detected legacy ESLint setup (${reason}); skipped ESLint 9 flat template (eslint.potetobuild.mjs). Upgrade to ESLint >= 9 flat config to enable potetobuild/eslint.`
+      );
+    } else {
+      const eslintTemplate = fs.readFileSync(
+        path.join(pkgRoot, "templates", stack, "eslint.potetobuild.mjs"),
+        "utf8"
+      );
+      planned.push({ relPath: "eslint.potetobuild.mjs", content: eslintTemplate });
+      notes.push(
+        "Generated eslint.potetobuild.mjs; rename or import it in eslint.config.mjs, ensure @eslint/js and typescript-eslint (or @babel/eslint-parser on TS 7+) are installed, and wire a 'lint' script."
+      );
+    }
+  }
+
+  const existingAgentsPath = path.join(targetDir, "AGENTS.md");
+  if (fs.existsSync(existingAgentsPath)) {
+    const rawAgents = fs.readFileSync(existingAgentsPath, "utf8").replace(/\r?\n$/, "");
+    const lineCount = rawAgents.length === 0 ? 0 : rawAgents.split(/\r?\n/).length;
+    if (lineCount > 120) {
+      notes.push(
+        `Existing AGENTS.md has ${lineCount} lines (> 120 max); trim or move reference docs under docs/ so check-repo passes.`
+      );
+    }
+  }
+
+  const results: Array<{
+    file: string;
+    status: "created" | "overwritten" | "updated" | "would-create" | "would-overwrite" | "would-update" | "skipped";
+  }> = planned.map((entry) => ({
+    file: entry.relPath,
+    status: writeFileWithPolicy(path.join(targetDir, entry.relPath), entry.content, { dryRun, force }),
+  }));
 
   const gitignorePath = path.join(targetDir, ".gitignore");
   const artifactIgnoreEntry = ".verify/artifacts/";
@@ -444,7 +607,7 @@ function cmdInit(args: string[]): number {
     if (!dryRun) {
       fs.writeFileSync(gitignorePath, `${artifactIgnoreEntry}\n`, "utf8");
     }
-    results.push({ file: ".gitignore", status: "created" });
+    results.push({ file: ".gitignore", status: dryRun ? "would-create" : "created" });
   } else {
     const existingGitignore = fs.readFileSync(gitignorePath, "utf8");
     const lines = existingGitignore.split(/\r?\n/).map((line) => line.trim());
@@ -486,6 +649,21 @@ function cmdInit(args: string[]): number {
     }
   }
 
+  const createdStarterFiles = results
+    .filter(
+      (r) =>
+        (r.file === ".verify/feature-map.md" ||
+          r.file === ".verify/boundaries.json" ||
+          r.file === ".verify/runtime.mjs") &&
+        (r.status === "created" || r.status === "would-create")
+    )
+    .map((r) => r.file);
+  if (createdStarterFiles.length > 0) {
+    notes.push(
+      `Starter files (${createdStarterFiles.join(", ")}) are intentionally strict templates; configure them for your repo before running check-boundaries --strict-unused, check-repo, or verify:runtime.`
+    );
+  }
+
   if (jsonOut) {
     console.log(
       JSON.stringify({ targetDir, stack, dryRun, files: results, ...(notes.length > 0 ? { notes } : {}) }, null, 2)
@@ -493,7 +671,7 @@ function cmdInit(args: string[]): number {
   } else {
     console.log(`potetobuild init (${stack})${dryRun ? " [dry-run]" : ""} in ${targetDir}`);
     for (const r of results) {
-      console.log(`  ${r.status.padEnd(13)} ${r.file}`);
+      console.log(`  ${r.status.padEnd(16)} ${r.file}`);
     }
     for (const note of notes) {
       console.log(`  note: ${note}`);
@@ -740,7 +918,9 @@ function cmdCheckBoundaries(args: string[]): number {
         }
       }
       if (strictUnused && report.warnings.length > 0) {
-        console.error("Boundaries check failed (--strict-unused): one or more rules matched 0 files.");
+        console.error(
+          "Boundaries check failed (--strict-unused): one or more boundary rules or disallow patterns matched 0 files."
+        );
       }
     }
   }

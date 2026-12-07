@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { compileGlobMatcher } from "./glob.js";
+import { isSubpath } from "./proof.js";
 
 export type FileDirective = "use client" | "use server";
 
@@ -17,6 +18,8 @@ export interface BoundaryRule {
 export interface BoundaryRuleStats {
   ruleId: string;
   matchedFiles: number;
+  matchedDisallowFiles: number;
+  unmatchedDisallowPatterns: string[];
 }
 
 export interface BoundaryCheckReport {
@@ -52,6 +55,11 @@ export interface BoundaryViolation {
 export interface TsconfigPathAliases {
   baseUrl?: string;
   paths: Record<string, string[]>;
+}
+
+export interface TsconfigPathAliasesResult {
+  aliases: TsconfigPathAliases;
+  files: string[];
 }
 
 function scriptKindForFile(fileName: string): ts.ScriptKind {
@@ -308,6 +316,25 @@ interface RawTsconfigChain {
   baseUrlDir?: string;
   baseUrl?: string;
   paths: Record<string, RawPathEntry>;
+  references: string[];
+  files: string[];
+}
+
+function resolveReferenceConfigPath(baseDir: string, refPath: string): string | null {
+  const rawRef = path.resolve(baseDir, refPath);
+  if (fs.existsSync(rawRef)) {
+    const st = fs.statSync(rawRef);
+    if (st.isDirectory()) {
+      const nested = path.join(rawRef, "tsconfig.json");
+      return fs.existsSync(nested) && fs.statSync(nested).isFile() ? nested : null;
+    }
+    return st.isFile() ? rawRef : null;
+  }
+  const withJson = `${rawRef}.json`;
+  if (fs.existsSync(withJson) && fs.statSync(withJson).isFile()) {
+    return withJson;
+  }
+  return null;
 }
 
 function readTsconfigRawChain(
@@ -315,19 +342,21 @@ function readTsconfigRawChain(
   visited = new Set<string>()
 ): RawTsconfigChain {
   const absConfig = path.resolve(configPath);
-  if (visited.has(absConfig) || !fs.existsSync(absConfig)) {
-    return { paths: {} };
+  if (visited.has(absConfig) || !fs.existsSync(absConfig) || !fs.statSync(absConfig).isFile()) {
+    return { paths: {}, references: [], files: [] };
   }
   visited.add(absConfig);
+  const files: string[] = [absConfig];
 
   const readRes = ts.readConfigFile(absConfig, ts.sys.readFile);
   if (readRes.error || !readRes.config || typeof readRes.config !== "object") {
-    return { paths: {} };
+    return { paths: {}, references: [], files };
   }
 
   const cfg = readRes.config as {
     extends?: string | string[];
     compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> };
+    references?: Array<{ path?: string }>;
   };
 
   const extendsList = Array.isArray(cfg.extends)
@@ -336,12 +365,25 @@ function readTsconfigRawChain(
       ? [cfg.extends]
       : [];
 
-  let inherited: RawTsconfigChain = { paths: {} };
+  let inherited: RawTsconfigChain = { paths: {}, references: [], files: [] };
   for (const ext of extendsList) {
     if (typeof ext !== "string" || !ext.startsWith(".")) continue;
     const extPath = path.resolve(path.dirname(absConfig), ext);
-    const candidate = fs.existsSync(extPath) ? extPath : `${extPath}.json`;
+    const hasExactFile = fs.existsSync(extPath) && fs.statSync(extPath).isFile();
+    const withJson = `${extPath}.json`;
+    const hasJsonFile = !extPath.endsWith(".json") && fs.existsSync(withJson) && fs.statSync(withJson).isFile();
+    const candidate = hasExactFile ? extPath : hasJsonFile ? withJson : null;
+    if (!candidate) {
+      if (!fs.existsSync(extPath)) {
+        files.push(extPath);
+      }
+      if (!extPath.endsWith(".json") && !fs.existsSync(withJson)) {
+        files.push(withJson);
+      }
+      continue;
+    }
     const parent = readTsconfigRawChain(candidate, visited);
+    files.push(...parent.files);
     inherited = {
       ...(parent.baseUrl !== undefined
         ? { baseUrl: parent.baseUrl }
@@ -357,6 +399,8 @@ function readTsconfigRawChain(
         ...inherited.paths,
         ...parent.paths,
       },
+      references: [],
+      files: [],
     };
   }
 
@@ -369,45 +413,175 @@ function readTsconfigRawChain(
     }
   }
 
+  // TypeScript does not inherit project references via `extends`
+  const ownReferences: string[] = [];
+  if (Array.isArray(cfg.references)) {
+    for (const ref of cfg.references) {
+      if (!ref || typeof ref !== "object" || typeof ref.path !== "string") continue;
+      const resolvedRef = resolveReferenceConfigPath(ownDir, ref.path);
+      if (resolvedRef) {
+        ownReferences.push(resolvedRef);
+      } else {
+        const rawRef = path.resolve(ownDir, ref.path);
+        if (fs.existsSync(rawRef)) {
+          if (fs.statSync(rawRef).isDirectory()) {
+            files.push(path.join(rawRef, "tsconfig.json"));
+          }
+        } else {
+          files.push(rawRef);
+          if (!rawRef.endsWith(".json")) {
+            files.push(`${rawRef}.json`, path.join(rawRef, "tsconfig.json"));
+          }
+        }
+      }
+    }
+  }
+
   const baseUrl = ownOptions.baseUrl ?? inherited.baseUrl;
   const baseUrlDir = ownOptions.baseUrl ? ownDir : inherited.baseUrlDir;
   return {
     ...(baseUrl !== undefined ? { baseUrl } : {}),
     ...(baseUrlDir !== undefined ? { baseUrlDir } : {}),
     paths: mergedPaths,
+    references: ownReferences,
+    files,
   };
 }
 
-/**
- * Load `compilerOptions.baseUrl` and `compilerOptions.paths` from `tsconfig.json` in `rootDir`.
- */
-export function loadTsconfigPathAliases(rootDir: string): TsconfigPathAliases {
-  const absRoot = path.resolve(rootDir);
-  const tsconfigPath = path.join(absRoot, "tsconfig.json");
-  if (!fs.existsSync(tsconfigPath)) {
-    return { paths: {} };
+function resolveSingleTsconfigAliases(
+  absRoot: string,
+  configPath: string,
+  visitedConfigs: Set<string>
+): TsconfigPathAliasesResult {
+  const absConfig = path.resolve(configPath);
+  if (visitedConfigs.has(absConfig)) {
+    return { aliases: { paths: {} }, files: [] };
   }
-  const chain = readTsconfigRawChain(tsconfigPath);
+  visitedConfigs.add(absConfig);
+
+  const chain = readTsconfigRawChain(absConfig, new Set<string>());
+  const files = [...new Set(chain.files)].filter((f) => fs.existsSync(f) || isSubpath(absRoot, f));
+
   let absBaseDir: string | undefined;
   let normalizedBaseUrl: string | undefined;
   if (chain.baseUrl !== undefined && chain.baseUrlDir !== undefined) {
     absBaseDir = path.resolve(chain.baseUrlDir, chain.baseUrl);
     const rel = path.relative(absRoot, absBaseDir).replace(/\\/g, "/");
-    normalizedBaseUrl = rel === "." ? "" : rel;
+    if (!rel.startsWith("..")) {
+      normalizedBaseUrl = rel === "." ? "" : rel;
+    }
   }
 
   const resolvedPaths: Record<string, string[]> = {};
+  const ownPatterns = new Set<string>();
   for (const [pattern, entry] of Object.entries(chain.paths)) {
     const anchorDir = absBaseDir ?? entry.definedInDir;
     resolvedPaths[pattern] = entry.targets.map((t) =>
       normalizePosix(path.relative(absRoot, path.resolve(anchorDir, t)))
     );
+    ownPatterns.add(pattern);
+  }
+
+  for (const refConfigPath of chain.references) {
+    if (!isSubpath(absRoot, refConfigPath)) continue;
+    const child = resolveSingleTsconfigAliases(absRoot, refConfigPath, visitedConfigs);
+    for (const f of child.files) {
+      if (!files.includes(f)) files.push(f);
+    }
+    for (const [pattern, targets] of Object.entries(child.aliases.paths)) {
+      if (ownPatterns.has(pattern)) continue;
+      if (!resolvedPaths[pattern]) {
+        resolvedPaths[pattern] = [...targets];
+      } else {
+        for (const t of targets) {
+          if (!resolvedPaths[pattern]!.includes(t)) {
+            resolvedPaths[pattern]!.push(t);
+          }
+        }
+      }
+    }
   }
 
   return {
-    ...(normalizedBaseUrl !== undefined ? { baseUrl: normalizedBaseUrl } : {}),
-    paths: resolvedPaths,
+    aliases: {
+      ...(normalizedBaseUrl !== undefined ? { baseUrl: normalizedBaseUrl } : {}),
+      paths: resolvedPaths,
+    },
+    files,
   };
+}
+
+/**
+ * Walk upward from `importerRelPath` within `rootDir` to locate the nearest `tsconfig.json`.
+ */
+export function findNearestTsconfig(rootDir: string, importerRelPath: string): string | null {
+  const absRoot = path.resolve(rootDir);
+  let cursor = path.dirname(path.resolve(absRoot, normalizePosix(importerRelPath)));
+  if (!isSubpath(absRoot, cursor)) {
+    cursor = absRoot;
+  }
+
+  while (true) {
+    const candidate = path.join(cursor, "tsconfig.json");
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+    if (path.resolve(cursor) === absRoot) {
+      break;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor || !isSubpath(absRoot, parent)) {
+      break;
+    }
+    cursor = parent;
+  }
+
+  return null;
+}
+
+/**
+ * Load `compilerOptions.baseUrl` and `compilerOptions.paths` from a `tsconfig` file (including `extends` and `references`)
+ * along with all inspected config file paths relative to `rootDir`.
+ */
+export function loadTsconfigPathAliasesWithFiles(
+  rootDir: string,
+  configPath?: string
+): TsconfigPathAliasesResult {
+  const absRoot = path.resolve(rootDir);
+  const targetConfig = configPath ? path.resolve(configPath) : path.join(absRoot, "tsconfig.json");
+  if (!fs.existsSync(targetConfig) || !fs.statSync(targetConfig).isFile()) {
+    return { aliases: { paths: {} }, files: [] };
+  }
+  return resolveSingleTsconfigAliases(absRoot, targetConfig, new Set<string>());
+}
+
+/**
+ * Load `compilerOptions.baseUrl` and `compilerOptions.paths` from `tsconfig.json` (plus `extends` and `references`)
+ * in `rootDir`.
+ */
+export function loadTsconfigPathAliases(rootDir: string, configPath?: string): TsconfigPathAliases {
+  return loadTsconfigPathAliasesWithFiles(rootDir, configPath).aliases;
+}
+
+/**
+ * Load `tsconfig` path aliases applicable to `importerRelPath`, using the nearest `tsconfig.json` within `rootDir`.
+ */
+export function loadTsconfigPathAliasesForFile(
+  rootDir: string,
+  importerRelPath: string,
+  cache?: Map<string, TsconfigPathAliases>
+): TsconfigPathAliases {
+  const absRoot = path.resolve(rootDir);
+  const nearest = findNearestTsconfig(absRoot, importerRelPath);
+  if (!nearest) {
+    return { paths: {} };
+  }
+  if (cache?.has(nearest)) {
+    return cache.get(nearest)!;
+  }
+  const aliases = loadTsconfigPathAliases(absRoot, nearest);
+  cache?.set(nearest, aliases);
+  return aliases;
 }
 
 function findExistingOnDisk(rootDir: string, relCandidate: string): string | null {
@@ -581,10 +755,15 @@ export function evaluateFileImportsAgainstRules(
   return violations;
 }
 
-function collectMatchingFiles(rootDir: string, include: string[], ignore: string[]): string[] {
+function collectWorkspaceFiles(
+  rootDir: string,
+  include: string[],
+  ignore: string[]
+): { includedFiles: string[]; allNonIgnoredFiles: string[] } {
   const includeMatchers = include.map((g) => compileGlobMatcher(g));
   const ignoreMatchers = ignore.map((g) => compileGlobMatcher(g));
-  const results: string[] = [];
+  const includedFiles: string[] = [];
+  const allNonIgnoredFiles: string[] = [];
 
   function walk(absDir: string, relDir: string): void {
     const entries = fs.readdirSync(absDir, { withFileTypes: true });
@@ -597,23 +776,81 @@ function collectMatchingFiles(rootDir: string, include: string[], ignore: string
       if (entry.isDirectory()) {
         walk(absPath, relPath);
       } else if (entry.isFile()) {
+        allNonIgnoredFiles.push(relPath);
         if (includeMatchers.some((m) => m(relPath))) {
-          results.push(relPath);
+          includedFiles.push(relPath);
         }
       }
     }
   }
 
   walk(rootDir, "");
-  results.sort();
-  return results;
+  includedFiles.sort();
+  allNonIgnoredFiles.sort();
+  return { includedFiles, allNonIgnoredFiles };
+}
+
+function readTopLevelWorkspaceEntries(rootDir: string): Set<string> {
+  const entries = new Set<string>();
+  if (!fs.existsSync(rootDir)) {
+    return entries;
+  }
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    if (entry.name === ".git" || entry.name === "node_modules") continue;
+    entries.add(entry.name);
+  }
+  return entries;
+}
+
+/**
+ * Determine whether a `disallow` pattern represents a workspace file glob rather than a Node builtin
+ * or external npm package specifier.
+ */
+export function isWorkspaceDisallowGlob(
+  pattern: string,
+  rootDirOrEntries?: string | ReadonlySet<string>
+): boolean {
+  const p = pattern.trim();
+  if (!p) return false;
+  if (p.startsWith("node:")) {
+    return false;
+  }
+  if (
+    p.startsWith("./") ||
+    p.startsWith("../") ||
+    p.startsWith("/") ||
+    p === "**" ||
+    p.startsWith("**/") ||
+    p.startsWith("@/")
+  ) {
+    return true;
+  }
+  if (p.startsWith("@")) {
+    return false;
+  }
+
+  const firstSeg = p.split("/", 1)[0] ?? "";
+  if (/[*?{[\]()]/.test(firstSeg)) {
+    return true;
+  }
+
+  const topLevelEntries =
+    typeof rootDirOrEntries === "string"
+      ? readTopLevelWorkspaceEntries(rootDirOrEntries)
+      : rootDirOrEntries;
+
+  if (topLevelEntries) {
+    return topLevelEntries.has(firstSeg);
+  }
+
+  return /[*?{[\]()]/.test(p) || p.includes("/");
 }
 
 /**
  * Collect sorted workspace-relative POSIX paths matching the boundaries include/ignore globs.
  */
 export function collectBoundaryFiles(rootDir: string, config: BoundariesConfig): string[] {
-  return collectMatchingFiles(path.resolve(rootDir), config.include, config.ignore ?? []);
+  return collectWorkspaceFiles(path.resolve(rootDir), config.include, config.ignore ?? []).includedFiles;
 }
 
 /**
@@ -621,14 +858,23 @@ export function collectBoundaryFiles(rootDir: string, config: BoundariesConfig):
  */
 export function checkBoundariesWithReport(rootDir: string, config: BoundariesConfig): BoundaryCheckReport {
   const absRoot = path.resolve(rootDir);
-  const files = collectMatchingFiles(absRoot, config.include, config.ignore ?? []);
-  const aliases = loadTsconfigPathAliases(absRoot);
+  const topLevelEntries = readTopLevelWorkspaceEntries(absRoot);
+  const { includedFiles: files, allNonIgnoredFiles } = collectWorkspaceFiles(
+    absRoot,
+    config.include,
+    config.ignore ?? []
+  );
+  const aliasCache = new Map<string, TsconfigPathAliases>();
   const allViolations: BoundaryViolation[] = [];
 
   const compiled = config.rules.map((rule) => ({
     rule,
     fromMatcher: compileGlobMatcher(rule.from),
-    disallowMatchers: rule.disallow.map((glob) => compileGlobMatcher(glob)),
+    disallowEntries: rule.disallow.map((glob) => ({
+      glob,
+      matcher: compileGlobMatcher(glob),
+      isWorkspaceGlob: isWorkspaceDisallowGlob(glob, topLevelEntries),
+    })),
     matchedFiles: 0,
   }));
 
@@ -650,6 +896,7 @@ export function checkBoundariesWithReport(rootDir: string, config: BoundariesCon
       entry.matchedFiles++;
     }
 
+    const aliases = loadTsconfigPathAliasesForFile(absRoot, fileNorm, aliasCache);
     const imports = extractImports(content, relFile);
     for (const imp of imports) {
       const resolvedTarget = resolveSpecifierTarget(fileNorm, imp.specifier, absRoot, aliases);
@@ -657,7 +904,7 @@ export function checkBoundariesWithReport(rootDir: string, config: BoundariesCon
         if (entry.rule.allowTypeOnly === true && imp.isTypeOnly) {
           continue;
         }
-        if (entry.disallowMatchers.some((isMatch) => isMatch(resolvedTarget))) {
+        if (entry.disallowEntries.some((d) => d.matcher(resolvedTarget))) {
           allViolations.push({
             file: fileNorm,
             line: imp.line,
@@ -671,18 +918,42 @@ export function checkBoundariesWithReport(rootDir: string, config: BoundariesCon
     }
   }
 
-  const ruleStats: BoundaryRuleStats[] = compiled.map((entry) => ({
-    ruleId: entry.rule.id,
-    matchedFiles: entry.matchedFiles,
-  }));
-
   const warnings: string[] = [];
-  for (const entry of compiled) {
+  const ruleStats: BoundaryRuleStats[] = compiled.map((entry) => {
+    let matchedDisallowFiles = 0;
+    const unmatchedDisallowPatterns: string[] = [];
+
+    for (const d of entry.disallowEntries) {
+      if (!d.isWorkspaceGlob) continue;
+      let count = 0;
+      for (const workspaceFile of allNonIgnoredFiles) {
+        if (d.matcher(normalizePosix(workspaceFile))) {
+          count++;
+        }
+      }
+      matchedDisallowFiles += count;
+      if (count === 0) {
+        unmatchedDisallowPatterns.push(d.glob);
+      }
+    }
+
     if (entry.matchedFiles === 0) {
       const directiveNote = entry.rule.fromDirective ? `, fromDirective '${entry.rule.fromDirective}'` : "";
       warnings.push(`Boundary rule '${entry.rule.id}' (${entry.rule.from}${directiveNote}) matched 0 files.`);
     }
-  }
+    for (const deadDisallow of unmatchedDisallowPatterns) {
+      warnings.push(
+        `Boundary rule '${entry.rule.id}' disallow pattern '${deadDisallow}' matched 0 workspace files.`
+      );
+    }
+
+    return {
+      ruleId: entry.rule.id,
+      matchedFiles: entry.matchedFiles,
+      matchedDisallowFiles,
+      unmatchedDisallowPatterns,
+    };
+  });
 
   return {
     violations: allViolations,

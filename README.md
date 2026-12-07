@@ -45,4 +45,10 @@ This runs static checks (`typecheck`, `build`, `lint`, `check:repo`, `check:boun
 
 Note: `.verify/artifacts/` is gitignored so binary screenshots and server logs do not bloat git history. Paste `proof.md` into your PR description and attach key screenshots or upload `.verify/artifacts/` as a CI workflow artifact.
 
+Harness details:
+- `createPotetoBuildConfig({ ignores })` applies `ignores` only to the `"potetobuild/rules"` flat-config block so downstream lint rules keep running on ignored files.
+- `potetobuild check-boundaries --strict-unused` fails when any rule matches 0 files or any workspace disallow pattern (under an existing top-level workspace entry, relative path, `@/`, or leading wildcard) matches 0 files (`node:*`, external packages, and `@scope/*` remain allowed).
+- `CheckStatus` supports `"SKIPPED"` alongside `"PASS"` and `"FAIL"` (`overallStatus` still fails if any check fails or every check was skipped).
+- `startManagedProcess` merges `options.env` onto `process.env` by default (`undefined` keys removed) and supports `inheritEnv: false` for a clean isolated environment.
+
 CI setup note: `.github/workflows/potetobuild-ci.yml` assumes `potetobuild` is installed as a git/local `devDependency` in the target repo (so `potetobuild` and `potetobuild/eslint` resolve in CI), and PRs flagged as `HUMAN_REVIEW_REQUIRED` stay blocked until a human adds the `one-way-door-approved` label.

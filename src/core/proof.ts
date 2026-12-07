@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 export type CheckKind = "static" | "runtime" | "doors" | "mutation" | "grade";
-export type CheckStatus = "PASS" | "FAIL";
+export type CheckStatus = "PASS" | "FAIL" | "SKIPPED";
+export type OverallProofStatus = "PASS" | "FAIL";
 
 export interface ProofCheckResult {
   id: string;
@@ -26,7 +27,7 @@ export interface ProofBundle {
   runId: string;
   timestamp: string;
   repoName: string;
-  overallStatus: CheckStatus;
+  overallStatus: OverallProofStatus;
   doorsStatus?: "TWO_WAY_DOOR" | "HUMAN_REVIEW_REQUIRED";
   checks: ProofCheckResult[];
   artifacts: ProofArtifact[];
@@ -70,10 +71,21 @@ export function validateProofBundle(bundle: unknown, runDir: string): string[] {
       }
       if (typeof c.id !== "string" || !c.id) errors.push(`checks[${i}] missing 'id'.`);
       if (typeof c.name !== "string" || !c.name) errors.push(`checks[${i}] missing 'name'.`);
-      if (c.status !== "PASS" && c.status !== "FAIL") errors.push(`checks[${i}] invalid status '${String(c.status)}'.`);
+      if (c.status !== "PASS" && c.status !== "FAIL" && c.status !== "SKIPPED") {
+        errors.push(`checks[${i}] invalid status '${String(c.status)}'.`);
+      }
+      if (c.status === "SKIPPED") {
+        const reason = typeof c.details === "string" ? c.details.replace(/\s+/g, "") : "";
+        if (reason.length < 5) {
+          errors.push(`checks[${i}] ('${String(c.id ?? "")}') has status SKIPPED without a non-empty 'details' reason.`);
+        }
+      }
     }
     if (b.overallStatus === "PASS" && b.checks.some((c) => c?.status === "FAIL")) {
       errors.push("overallStatus cannot be PASS when one or more checks have status FAIL.");
+    }
+    if (b.overallStatus === "PASS" && !b.checks.some((c) => c?.status === "PASS")) {
+      errors.push("overallStatus cannot be PASS without at least one passing check (all checks were skipped).");
     }
   }
 
@@ -120,6 +132,7 @@ function escapeCell(text: string): string {
  * Render a concise PR-ready Markdown summary from a validated ProofBundle.
  */
 export function renderProofMarkdown(bundle: ProofBundle): string {
+  const skippedCount = bundle.checks.filter((c) => c.status === "SKIPPED").length;
   const lines: string[] = [
     `# Verification Proof Bundle (${bundle.overallStatus})`,
     "",
@@ -127,6 +140,9 @@ export function renderProofMarkdown(bundle: ProofBundle): string {
     `- **Run ID:** ${bundle.runId}`,
     `- **Timestamp:** ${bundle.timestamp}`,
     ...(bundle.doorsStatus ? [`- **Door Classification:** ${bundle.doorsStatus}`] : []),
+    ...(skippedCount > 0
+      ? [`- **Skipped Checks:** ${skippedCount} of ${bundle.checks.length} (environment-gated; verify before release)`]
+      : []),
     ...(bundle.summary ? [`- **Summary:** ${bundle.summary}`] : []),
     "",
     "## Checks",
