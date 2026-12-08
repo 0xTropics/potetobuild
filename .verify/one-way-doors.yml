@@ -14,6 +14,7 @@ rules:
     description: Modifying package bin/exports or CI templates affects downstream automation
     paths:
       - "package.json"
+      - "knip.json"
       - "templates/github/**"
       - ".github/**"
     action: require_human_review

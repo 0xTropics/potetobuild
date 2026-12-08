@@ -215,7 +215,7 @@ async function driveCheckoutBrowser(browser, url, screenshotPath) {
   }
 }
 
-function getRepoDoorStatus() {
+function getRepoDoorInfo() {
   const res = runCliSubprocess(["check-doors", "--cwd", REPO_ROOT, "--json"], REPO_ROOT);
   if (res.status !== 0 && res.status !== 2) {
     throw new Error(`check-doors failed on repo root (exit ${res.status}): ${res.stderr}`);
@@ -224,7 +224,16 @@ function getRepoDoorStatus() {
   if (parsed.classification !== "TWO_WAY_DOOR" && parsed.classification !== "HUMAN_REVIEW_REQUIRED") {
     throw new Error(`Unexpected door classification: ${String(parsed.classification)}`);
   }
-  return parsed.classification;
+  const doorsReasons = Array.isArray(parsed.matches)
+    ? [
+        ...new Set(
+          parsed.matches
+            .filter((m) => m && typeof m.file === "string" && typeof m.description === "string")
+            .map((m) => `${m.file} — ${m.description}`)
+        ),
+      ]
+    : [];
+  return { doorsStatus: parsed.classification, doorsReasons };
 }
 
 async function main() {
@@ -687,9 +696,16 @@ document.getElementById("clear-discount").addEventListener("click", () => {
         "check-repo, check-boundaries --strict-unused, and starter check-doors (with .verify/artifacts/ + Tailwind truncate table) all exited 0",
     });
 
-    const repoDoorsStatus = getRepoDoorStatus();
+    const { doorsStatus: repoDoorsStatus, doorsReasons: repoDoorsReasons } = getRepoDoorInfo();
     const finalized = proofRun.finalize({
       doorsStatus: repoDoorsStatus,
+      ...(repoDoorsReasons.length > 0 ? { doorsReasons: repoDoorsReasons } : {}),
+      flowDiagram: [
+        "flowchart LR",
+        '  Visit["Open checkout page"] --> Code["Enter SAVE20 & Apply"]',
+        '  Code --> Total["Total updates $54.98 -> $44.98"]',
+        '  Total --> Clear["Click Clear -> $54.98"]',
+      ].join("\n"),
       summary: "All 7 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
     });
 
@@ -699,6 +715,10 @@ document.getElementById("clear-discount").addEventListener("click", () => {
       { cwd: REPO_ROOT, encoding: "utf8" }
     );
     assert.match(summaryOut, /Verification Proof Bundle \(PASS\)/);
+    assert.match(summaryOut, /Verdict:/);
+    assert.match(summaryOut, /## Visual Proof/);
+    assert.match(summaryOut, /!\[.*\]\(proof-checkout-fixed\.png\)/);
+    assert.match(summaryOut, /```mermaid/);
     console.log(`\nRuntime verification PASS. Proof bundle saved at:\n  ${finalized.proofMdPath}`);
   } catch (err) {
     if (shuttingDown) {
@@ -712,8 +732,10 @@ document.getElementById("clear-discount").addEventListener("click", () => {
       details: err instanceof Error ? err.message : String(err),
     });
     try {
+      const { doorsStatus, doorsReasons } = getRepoDoorInfo();
       proofRun.finalize({
-        doorsStatus: getRepoDoorStatus(),
+        doorsStatus,
+        ...(doorsReasons.length > 0 ? { doorsReasons } : {}),
         summary: "Runtime verification aborted with failure.",
       });
     } catch {

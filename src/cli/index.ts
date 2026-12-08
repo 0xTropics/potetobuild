@@ -235,6 +235,8 @@ rules:
       - ".verify/runtime.mjs"
       - "eslint.potetobuild.mjs"
       - "eslint.config.*"
+      - "knip.json"
+      - "knip.config.*"
       - "next.config.*"
       - ".github/workflows/**"
       - ".npmrc"
@@ -282,23 +284,34 @@ function resolveRepoName() {
   return path.basename(process.cwd());
 }
 
-function resolveDoorsStatus() {
+function resolveDoorsInfo() {
   const cliPath = path.resolve("node_modules/potetobuild/dist/cli/index.js");
-  if (!fs.existsSync(cliPath)) return undefined;
+  if (!fs.existsSync(cliPath)) return { doorsStatus: undefined, doorsReasons: [] };
   const res = spawnSync(process.execPath, [cliPath, "check-doors", "--cwd", ".", "--json"], {
     encoding: "utf8",
   });
   if (res.status === 0 || res.status === 2) {
     try {
       const parsed = JSON.parse(res.stdout);
-      if (parsed.classification === "TWO_WAY_DOOR" || parsed.classification === "HUMAN_REVIEW_REQUIRED") {
-        return parsed.classification;
-      }
+      const doorsStatus =
+        parsed.classification === "TWO_WAY_DOOR" || parsed.classification === "HUMAN_REVIEW_REQUIRED"
+          ? parsed.classification
+          : undefined;
+      const doorsReasons = Array.isArray(parsed.matches)
+        ? [
+            ...new Set(
+              parsed.matches
+                .filter((m) => m && typeof m.file === "string" && typeof m.description === "string")
+                .map((m) => m.file + " — " + m.description)
+            ),
+          ]
+        : [];
+      return { doorsStatus, doorsReasons };
     } catch {
-      return undefined;
+      return { doorsStatus: undefined, doorsReasons: [] };
     }
   }
-  return undefined;
+  return { doorsStatus: undefined, doorsReasons: [] };
 }
 
 const proofRun = createProofRun(path.resolve(".verify/artifacts"), resolveRepoName());
@@ -315,9 +328,10 @@ proofRun.addCheck({
   status: "FAIL",
   details: "Untouched starter .verify/runtime.mjs; implement .verify/feature-map.md checks and set status PASS when verified.",
 });
-const doorsStatus = resolveDoorsStatus();
+const { doorsStatus, doorsReasons } = resolveDoorsInfo();
 const { bundle, proofMdPath } = proofRun.finalize({
   ...(doorsStatus ? { doorsStatus } : {}),
+  ...(doorsReasons.length > 0 ? { doorsReasons } : {}),
   summary: "Starter harness is not configured yet; implement .verify/feature-map.md checks in .verify/runtime.mjs.",
 });
 console.error("Starter runtime harness is unconfigured (bundle status:", bundle.overallStatus, "):", proofMdPath);
@@ -346,12 +360,22 @@ function isDefaultNpmDummyTest(cmd: string): boolean {
   return /no test specified/i.test(cmd);
 }
 
-function composeVerifyStaticScript(existingScripts: Record<string, string>): string {
+function hasNonEmptyScript(scripts: Record<string, string>, key: string): boolean {
+  return typeof scripts[key] === "string" && scripts[key]!.trim().length > 0;
+}
+
+function composeVerifyStaticScript(
+  existingScripts: Record<string, string>,
+  options: { addDeadcodeScript?: boolean } = {}
+): string {
   const parts: string[] = [];
-  if (existingScripts.typecheck) parts.push("npm run typecheck");
-  else if (existingScripts["type-check"]) parts.push("npm run type-check");
-  if (existingScripts.build) parts.push("npm run build");
-  if (existingScripts.lint) parts.push("npm run lint");
+  if (hasNonEmptyScript(existingScripts, "typecheck")) parts.push("npm run typecheck");
+  else if (hasNonEmptyScript(existingScripts, "type-check")) parts.push("npm run type-check");
+  if (hasNonEmptyScript(existingScripts, "build")) parts.push("npm run build");
+  if (hasNonEmptyScript(existingScripts, "lint")) parts.push("npm run lint");
+  if (hasNonEmptyScript(existingScripts, "check:deadcode")) parts.push("npm run check:deadcode");
+  else if (hasNonEmptyScript(existingScripts, "knip")) parts.push("npm run knip");
+  else if (options.addDeadcodeScript) parts.push("npm run check:deadcode");
   parts.push("npm run check:repo", "npm run check:boundaries");
   if (existingScripts.test && !isDefaultNpmDummyTest(existingScripts.test)) {
     parts.push("npm test");
@@ -537,12 +561,27 @@ function cmdInit(args: string[]): number {
       );
     }
 
+    const hasKnipDep =
+      Object.prototype.hasOwnProperty.call(deps, "knip") ||
+      Object.prototype.hasOwnProperty.call(devDeps, "knip");
+    const hasDeadcodeScript =
+      hasNonEmptyScript(existingScripts, "check:deadcode") ||
+      hasNonEmptyScript(existingScripts, "knip");
+    const willAddDeadcodeScript =
+      hasKnipDep && !hasDeadcodeScript && (existingScripts["check:deadcode"] === undefined || force);
+    if (!hasKnipDep && !hasDeadcodeScript) {
+      notes.push(
+        "Optional: install 'knip' (`npm install -D knip`) and wire `'check:deadcode': 'knip'` into verify:static to catch unused files and exports automatically."
+      );
+    }
+
     const desiredScripts: Record<string, string> = {
       "check:doors": "potetobuild check-doors",
       "check:boundaries": "potetobuild check-boundaries . --strict-unused",
       "check:repo": "potetobuild check-repo .",
+      ...(willAddDeadcodeScript ? { "check:deadcode": "knip" } : {}),
       "verify:runtime": "node .verify/runtime.mjs",
-      "verify:static": composeVerifyStaticScript(existingScripts),
+      "verify:static": composeVerifyStaticScript(existingScripts, { addDeadcodeScript: willAddDeadcodeScript }),
     };
 
     nextScripts = { ...existingScripts };

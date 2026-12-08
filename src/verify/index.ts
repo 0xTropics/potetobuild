@@ -267,6 +267,8 @@ export interface ProofRunController {
   addCheck: (check: ProofCheckResult) => void;
   finalize: (meta?: {
     doorsStatus?: ProofBundle["doorsStatus"];
+    doorsReasons?: string[];
+    flowDiagram?: string;
     summary?: string;
   }) => {
     bundle: ProofBundle;
@@ -417,6 +419,8 @@ export function createProofRun(
         repoName,
         overallStatus,
         ...(meta.doorsStatus ? { doorsStatus: meta.doorsStatus } : {}),
+        ...(meta.doorsReasons && meta.doorsReasons.length > 0 ? { doorsReasons: meta.doorsReasons } : {}),
+        ...(meta.flowDiagram !== undefined ? { flowDiagram: meta.flowDiagram } : {}),
         ...(meta.summary ? { summary: meta.summary } : {}),
         checks,
         artifacts,

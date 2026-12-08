@@ -29,9 +29,16 @@ export interface ProofBundle {
   repoName: string;
   overallStatus: OverallProofStatus;
   doorsStatus?: "TWO_WAY_DOOR" | "HUMAN_REVIEW_REQUIRED";
+  doorsReasons?: string[];
+  flowDiagram?: string;
   checks: ProofCheckResult[];
   artifacts: ProofArtifact[];
   summary?: string;
+}
+
+export interface HumanProofVerdict {
+  headline: string;
+  guidance: string;
 }
 
 /**
@@ -59,6 +66,27 @@ export function validateProofBundle(bundle: unknown, runDir: string): string[] {
   if (b.overallStatus !== "PASS" && b.overallStatus !== "FAIL") {
     errors.push(`Proof bundle overallStatus must be PASS or FAIL, got ${String(b.overallStatus)}.`);
   }
+  if (b.doorsStatus !== undefined && b.doorsStatus !== "TWO_WAY_DOOR" && b.doorsStatus !== "HUMAN_REVIEW_REQUIRED") {
+    errors.push(`Proof bundle doorsStatus must be TWO_WAY_DOOR or HUMAN_REVIEW_REQUIRED, got ${String(b.doorsStatus)}.`);
+  }
+  if (b.doorsReasons !== undefined) {
+    if (!Array.isArray(b.doorsReasons)) {
+      errors.push("Proof bundle 'doorsReasons' must be an array of non-empty strings.");
+    } else {
+      for (let i = 0; i < b.doorsReasons.length; i++) {
+        if (typeof b.doorsReasons[i] !== "string" || b.doorsReasons[i]!.trim().length === 0) {
+          errors.push(`doorsReasons[${i}] must be a non-empty string.`);
+        }
+      }
+    }
+  }
+  if (b.flowDiagram !== undefined) {
+    if (typeof b.flowDiagram !== "string" || b.flowDiagram.trim().length === 0) {
+      errors.push("Proof bundle 'flowDiagram' must be a non-empty string.");
+    } else if (b.flowDiagram.includes("```")) {
+      errors.push("Proof bundle 'flowDiagram' must not contain triple backticks.");
+    }
+  }
 
   if (!Array.isArray(b.checks) || b.checks.length === 0) {
     errors.push("Proof bundle must contain a non-empty 'checks' array.");
@@ -77,7 +105,9 @@ export function validateProofBundle(bundle: unknown, runDir: string): string[] {
       if (c.status === "SKIPPED") {
         const reason = typeof c.details === "string" ? c.details.replace(/\s+/g, "") : "";
         if (reason.length < 5) {
-          errors.push(`checks[${i}] ('${String(c.id ?? "")}') has status SKIPPED without a non-empty 'details' reason.`);
+          errors.push(
+            `checks[${i}] ('${String(c.id ?? "")}') has status SKIPPED without a 'details' reason (at least 5 non-whitespace characters).`
+          );
         }
       }
     }
@@ -125,7 +155,72 @@ export function validateProofBundle(bundle: unknown, runDir: string): string[] {
 }
 
 function escapeCell(text: string): string {
-  return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+  return text.replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
+}
+
+function sanitizeInlineMarkdown(text: string): string {
+  return text.replace(/[\r\n]+/g, " ").replace(/</g, "&lt;").replace(/>/g, "&gt;").trim();
+}
+
+function sanitizeMarkdownAlt(text: string): string {
+  const cleaned = text
+    .replace(/[[\]\\]/g, "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .trim();
+  return cleaned || "Screenshot";
+}
+
+function encodeMarkdownAssetPath(relPath: string): string {
+  return relPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((segment) =>
+      segment === "." || segment === ".."
+        ? segment
+        : encodeURIComponent(segment).replace(/\(/g, "%28").replace(/\)/g, "%29")
+    )
+    .join("/");
+}
+
+/**
+ * Derive a plain-English merge verdict and review guidance from a validated ProofBundle.
+ */
+export function describeHumanVerdict(bundle: ProofBundle): HumanProofVerdict {
+  if (bundle.overallStatus === "FAIL") {
+    return {
+      headline: "DO NOT MERGE — Verification failed",
+      guidance: "One or more required checks failed. Review Checks and Visual Proof below before proceeding.",
+    };
+  }
+  if (bundle.doorsStatus === "HUMAN_REVIEW_REQUIRED") {
+    return {
+      headline: "NEEDS YOUR REVIEW — Touches high-impact areas",
+      guidance:
+        "Checks passed, but high-impact files or patterns were modified. Inspect the flagged door items and Visual Proof before approving.",
+    };
+  }
+  const hasSkipped = bundle.checks.some((c) => c.status === "SKIPPED");
+  if (hasSkipped) {
+    return {
+      headline:
+        bundle.doorsStatus === "TWO_WAY_DOOR"
+          ? "PASS WITH SKIPPED CHECKS — Reversible change"
+          : "PASS WITH SKIPPED CHECKS — Verify skipped items",
+      guidance: "Active checks passed, though environment-gated checks were skipped; confirm before release.",
+    };
+  }
+  if (bundle.doorsStatus === "TWO_WAY_DOOR") {
+    return {
+      headline: "SAFE TO MERGE — Reversible change verified",
+      guidance: "All checks passed and no high-impact one-way doors were touched.",
+    };
+  }
+  return {
+    headline: "CHECKS PASSED — Door status not checked",
+    guidance: "All checks passed, though door classification was not recorded for this run.",
+  };
 }
 
 /**
@@ -133,23 +228,60 @@ function escapeCell(text: string): string {
  */
 export function renderProofMarkdown(bundle: ProofBundle): string {
   const skippedCount = bundle.checks.filter((c) => c.status === "SKIPPED").length;
+  const verdict = describeHumanVerdict(bundle);
+  const screenshots = bundle.artifacts.filter((a) => a.kind === "screenshot");
+  const flow = typeof bundle.flowDiagram === "string" && bundle.flowDiagram.trim().length > 0
+    ? bundle.flowDiagram.trim()
+    : null;
+
   const lines: string[] = [
     `# Verification Proof Bundle (${bundle.overallStatus})`,
     "",
-    `- **Repo:** ${bundle.repoName}`,
-    `- **Run ID:** ${bundle.runId}`,
-    `- **Timestamp:** ${bundle.timestamp}`,
+    `> **Verdict: ${verdict.headline}**`,
+    `> ${verdict.guidance}`,
+    "",
+    `- **Repo:** ${sanitizeInlineMarkdown(bundle.repoName)}`,
+    `- **Run ID:** ${sanitizeInlineMarkdown(bundle.runId)}`,
+    `- **Timestamp:** ${sanitizeInlineMarkdown(bundle.timestamp)}`,
     ...(bundle.doorsStatus ? [`- **Door Classification:** ${bundle.doorsStatus}`] : []),
-    ...(skippedCount > 0
-      ? [`- **Skipped Checks:** ${skippedCount} of ${bundle.checks.length} (environment-gated; verify before release)`]
-      : []),
-    ...(bundle.summary ? [`- **Summary:** ${bundle.summary}`] : []),
+  ];
+
+  if (bundle.doorsReasons && bundle.doorsReasons.length > 0) {
+    for (const reason of bundle.doorsReasons) {
+      const sanitized = sanitizeInlineMarkdown(reason);
+      if (sanitized.length > 0) {
+        lines.push(`  - ${sanitized}`);
+      }
+    }
+  }
+
+  if (skippedCount > 0) {
+    lines.push(
+      `- **Skipped Checks:** ${skippedCount} of ${bundle.checks.length} (environment-gated; verify before release)`
+    );
+  }
+  if (bundle.summary) {
+    lines.push(`- **Summary:** ${sanitizeInlineMarkdown(bundle.summary)}`);
+  }
+
+  if (screenshots.length > 0 || flow !== null) {
+    lines.push("", "## Visual Proof");
+    for (const shot of screenshots) {
+      const labelHeading = sanitizeInlineMarkdown(shot.label) || "Screenshot";
+      lines.push("", `### ${labelHeading}`, "", `![${sanitizeMarkdownAlt(shot.label)}](${encodeMarkdownAssetPath(shot.path)})`);
+    }
+    if (flow !== null) {
+      lines.push("", "### User Flow", "", "```mermaid", flow, "```");
+    }
+  }
+
+  lines.push(
     "",
     "## Checks",
     "",
     "| ID | Name | Kind | Status | Evidence / Red -> Green |",
-    "| --- | --- | --- | --- | --- |",
-  ];
+    "| --- | --- | --- | --- | --- |"
+  );
 
   for (const check of bundle.checks) {
     const parts: string[] = [];
@@ -167,7 +299,9 @@ export function renderProofMarkdown(bundle: ProofBundle): string {
     lines.push("- None");
   } else {
     for (const art of bundle.artifacts) {
-      lines.push(`- **${art.label}** (${art.kind}): \`${art.path}\``);
+      const safeLabel = sanitizeInlineMarkdown(art.label) || "Artifact";
+      const safePath = art.path.replace(/[\r\n`]+/g, " ");
+      lines.push(`- **${safeLabel}** (${art.kind}): \`${safePath}\``);
     }
   }
   lines.push("");

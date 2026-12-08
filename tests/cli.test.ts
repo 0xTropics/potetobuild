@@ -513,4 +513,139 @@ describe("potetobuild CLI", () => {
     const ciYml = fs.readFileSync(path.join(legacyRepo, ".github", "workflows", "potetobuild-ci.yml"), "utf8");
     expect(ciYml).toContain("branches: [master]");
   });
+
+  it("detects knip in init, flags knip.json in starter doors, and records doorsReasons in starter runtime", () => {
+    const withKnipDep = makeTempDir("pb-knip-dep-");
+    fs.writeFileSync(
+      path.join(withKnipDep, "package.json"),
+      JSON.stringify({
+        name: "with-knip-dep",
+        devDependencies: { potetobuild: "0.2.0", knip: "^6.53.0" },
+        scripts: { typecheck: "tsc --noEmit", lint: "eslint ." },
+      })
+    );
+    const depLogs: string[] = [];
+    const depSpy = vi.spyOn(console, "log").mockImplementation((m: unknown) => depLogs.push(String(m)));
+    try {
+      expect(runCli(["init", withKnipDep, "--stack", "node", "--json"])).toBe(0);
+    } finally {
+      depSpy.mockRestore();
+    }
+    const depInit = JSON.parse(depLogs.join("\n")) as { notes?: string[] };
+    expect((depInit.notes ?? []).some((n) => /check:deadcode|knip/i.test(n))).toBe(false);
+    const depPkg = JSON.parse(fs.readFileSync(path.join(withKnipDep, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(depPkg.scripts["check:deadcode"]).toBe("knip");
+    expect(depPkg.scripts["verify:static"]).toBe(
+      "npm run typecheck && npm run lint && npm run check:deadcode && npm run check:repo && npm run check:boundaries"
+    );
+
+    const repeatDepLogs: string[] = [];
+    const repeatDepSpy = vi.spyOn(console, "log").mockImplementation((m: unknown) => repeatDepLogs.push(String(m)));
+    try {
+      expect(runCli(["init", withKnipDep, "--stack", "node", "--json"])).toBe(0);
+    } finally {
+      repeatDepSpy.mockRestore();
+    }
+    const repeatDepInit = JSON.parse(repeatDepLogs.join("\n")) as { files: Array<{ file: string; status: string }> };
+    expect(repeatDepInit.files.find((f) => f.file === "package.json")?.status).toBe("skipped");
+    const repeatDepPkg = JSON.parse(fs.readFileSync(path.join(withKnipDep, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(repeatDepPkg.scripts["check:deadcode"]).toBe("knip");
+    expect(repeatDepPkg.scripts["verify:static"]).toBe(depPkg.scripts["verify:static"]);
+
+    const emptyDeadcodeRepo = makeTempDir("pb-empty-deadcode-");
+    fs.writeFileSync(
+      path.join(emptyDeadcodeRepo, "package.json"),
+      JSON.stringify({
+        name: "empty-deadcode",
+        devDependencies: { potetobuild: "0.2.0", knip: "^6.53.0" },
+        scripts: { typecheck: "tsc --noEmit", "check:deadcode": "" },
+      })
+    );
+    expect(runCli(["init", emptyDeadcodeRepo, "--stack", "node"])).toBe(0);
+    const emptyDeadcodePkg = JSON.parse(fs.readFileSync(path.join(emptyDeadcodeRepo, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(emptyDeadcodePkg.scripts["check:deadcode"]).toBe("");
+    expect(emptyDeadcodePkg.scripts["verify:static"]).toBe(
+      "npm run typecheck && npm run check:repo && npm run check:boundaries"
+    );
+
+    const withKnipScript = makeTempDir("pb-knip-script-");
+    fs.writeFileSync(
+      path.join(withKnipScript, "package.json"),
+      JSON.stringify({
+        name: "with-knip-script",
+        devDependencies: { potetobuild: "0.2.0" },
+        scripts: { typecheck: "tsc --noEmit", knip: "knip" },
+      })
+    );
+    const scriptLogs: string[] = [];
+    const scriptSpy = vi.spyOn(console, "log").mockImplementation((m: unknown) => scriptLogs.push(String(m)));
+    try {
+      expect(runCli(["init", withKnipScript, "--stack", "node", "--json"])).toBe(0);
+    } finally {
+      scriptSpy.mockRestore();
+    }
+    const scriptInit = JSON.parse(scriptLogs.join("\n")) as { notes?: string[] };
+    expect((scriptInit.notes ?? []).some((n) => /check:deadcode|knip/i.test(n))).toBe(false);
+    const scriptPkg = JSON.parse(fs.readFileSync(path.join(withKnipScript, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(scriptPkg.scripts["check:deadcode"]).toBeUndefined();
+    expect(scriptPkg.scripts["verify:static"]).toBe(
+      "npm run typecheck && npm run knip && npm run check:repo && npm run check:boundaries"
+    );
+
+    const noKnip = makeTempDir("pb-no-knip-");
+    fs.writeFileSync(
+      path.join(noKnip, "package.json"),
+      JSON.stringify({
+        name: "no-knip",
+        devDependencies: { potetobuild: "0.2.0" },
+        scripts: { typecheck: "tsc --noEmit" },
+      })
+    );
+    const noKnipLogs: string[] = [];
+    const noKnipSpy = vi.spyOn(console, "log").mockImplementation((m: unknown) => noKnipLogs.push(String(m)));
+    try {
+      expect(runCli(["init", noKnip, "--stack", "node", "--json"])).toBe(0);
+    } finally {
+      noKnipSpy.mockRestore();
+    }
+    const noKnipInit = JSON.parse(noKnipLogs.join("\n")) as { notes?: string[] };
+    expect((noKnipInit.notes ?? []).some((n) => /knip/i.test(n) && /check:deadcode/.test(n))).toBe(true);
+    const noKnipPkg = JSON.parse(fs.readFileSync(path.join(noKnip, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(noKnipPkg.scripts["check:deadcode"]).toBeUndefined();
+    expect(noKnipPkg.scripts["verify:static"]).toBe("npm run typecheck && npm run check:repo && npm run check:boundaries");
+
+    expect(runCli(["check-doors", "--cwd", noKnip, "--files", "knip.json"])).toBe(2);
+
+    execFileSync("git", ["init", "-b", "main"], { cwd: noKnip });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: noKnip });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: noKnip });
+    execFileSync("git", ["add", "-A"], { cwd: noKnip });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: noKnip });
+    fs.mkdirSync(path.join(noKnip, "supabase", "migrations"), { recursive: true });
+    fs.writeFileSync(path.join(noKnip, "supabase", "migrations", "001.sql"), "CREATE TABLE demo (id int);\n");
+
+    const nmDir = path.join(noKnip, "node_modules");
+    fs.mkdirSync(nmDir, { recursive: true });
+    fs.symlinkSync(path.resolve(import.meta.dirname, ".."), path.join(nmDir, "potetobuild"));
+    const starterRun = spawnSync(process.execPath, [path.join(noKnip, ".verify", "runtime.mjs")], {
+      cwd: noKnip,
+      encoding: "utf8",
+    });
+    expect(starterRun.status).toBe(1);
+    const starterJson = JSON.parse(
+      fs.readFileSync(path.join(noKnip, ".verify", "artifacts", "latest", "proof.json"), "utf8")
+    ) as { doorsStatus?: string; doorsReasons?: string[] };
+    expect(starterJson.doorsStatus).toBe("HUMAN_REVIEW_REQUIRED");
+    expect(starterJson.doorsReasons?.some((r) => r.includes("supabase/migrations/001.sql"))).toBe(true);
+  });
 });

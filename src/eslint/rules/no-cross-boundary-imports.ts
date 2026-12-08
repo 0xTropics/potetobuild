@@ -12,7 +12,7 @@ import {
   parseBoundariesConfig,
 } from "../../core/boundaries.js";
 
-export interface CrossBoundaryRuleOptions {
+interface CrossBoundaryRuleOptions {
   rootDir?: string;
   rules?: BoundaryRule[];
 }

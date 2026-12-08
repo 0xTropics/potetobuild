@@ -22,4 +22,4 @@ Never respond to a recurring agent mistake by merely adding another bullet to `A
 
 4. **Sweep existing copies and prove GREEN:**
    - Remember that each workaround copy in a repo makes the next agent copy it. Search the codebase for other occurrences of the same anti-pattern and eliminate them.
-   - Restore the fix, run `npm run verify:static` and affected `npm run verify:runtime` checks, and confirm everything passes green.
+   - Restore the fix, run `npm run verify:static` (and `npm run check:deadcode` if configured separately) and affected `npm run verify:runtime` checks, and confirm everything passes green.

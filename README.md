@@ -37,9 +37,9 @@ Writing longer and longer instructions into prompt files doesn't reliably stop t
 When set up in a repository, `potetobuild` adds concrete guardrails that run automatically on every check:
 
 - **Strict separation between folders (`.verify/boundaries.json`):** Stops an agent from accidentally pulling server-only keys, database code, or internal helpers into browser pages (and vice versa).
-- **Automatic code hygiene (`potetobuild/eslint`):** Blocks fragile timing workarounds in product code, rejects excuse or stale filler comments, and stops agents from muting warnings without an explicit constraint reason.
+- **Automatic code hygiene (`potetobuild/eslint` & optional `knip`):** Blocks fragile timing workarounds in product code, rejects excuse or stale filler comments, stops agents from muting warnings without an explicit constraint reason, and catches unused files or leftover code before agents copy them.
 - **Plain-English feature map (`.verify/feature-map.md`):** Lists what your app actually does from a user's point of view — how someone clicks to each feature and what must happen for it to count as working — so both you and your AI share clear names instead of guessing.
-- **Runnable Proof Bundle (`.verify/runtime.mjs` -> `.verify/artifacts/latest/proof.md`):** Starts your app or tool, exercises real user flows (such as clicking through pages in a real browser or running commands), shuts everything down cleanly, and writes a saved summary (`proof.md`) backed by real logs or screenshots.
+- **Human-first Visual Proof Bundle (`.verify/runtime.mjs` -> `.verify/artifacts/latest/proof.md`):** Starts your app or tool, exercises real user flows (such as clicking through pages in a real browser or running commands), shuts everything down cleanly, and writes a saved summary (`proof.md`) that opens with a plain-English merge verdict, flagged high-impact areas, inline screenshots, and an optional user-flow diagram.
 - **"Stop and ask me" safety pauses (`.verify/one-way-doors.yml` + GitHub workflow):** Watches for changes that are risky or hard to reverse — authentication, payments/billing, database changes, package lockfiles, or deploy workflows — and blocks merging on GitHub until a human explicitly adds the `one-way-door-approved` label.
 
 ### The 5 on-demand agent commands
@@ -109,12 +109,12 @@ Note: Starter `.verify/feature-map.md`, `.verify/boundaries.json`, and `.verify/
 To be clear about current boundaries and scope:
 
 - **What `potetobuild` delivers today (the inner-loop trust foundation):**
-  - Enforced module boundaries, raw-timer/hook footgun rules, excuse-comment elimination, a `<= 120`-line `AGENTS.md` cap, user-perspective Feature Maps, runnable Proof Bundles, and the `pb-ratchet` loop — directly implementing Layers 1–4 of poteto's talk.
+  - Enforced module boundaries, raw-timer/hook footgun rules, excuse-comment elimination, optional `knip` dead-code detection (`verify:static`), a `<= 120`-line `AGENTS.md` cap, user-perspective Feature Maps, human-first Visual Proof Bundles (plain-English merge verdict, flagged door reasons, inline screenshots, and optional user-flow diagrams), and the `pb-ratchet` loop — directly implementing Layers 1–4 of poteto's talk.
   - Added guardrails for solo or less-technical owners: one-way-door PR checks (with `one-way-door-approved` gating in GitHub Actions) and fresh cross-model grading (`pb-grade`).
-- **What is not built in `v0.1.x`:**
-  - **Formal verification & UI fuzzing:** poteto's talk mentions experimenting with TLA+, Lean, and Bombadil UI property fuzzing; `potetobuild` focuses on deterministic lint, boundary, test, and scripted runtime checks.
-  - **Autonomous merge factory (outer loop):** poteto explicitly notes that auto-fuzzing every release, auto-opening fix PRs, and auto-merging only come *after* the inner loop stops generating slop. `potetobuild` stops at verification and PR gating; its starter CI workflow runs one-way-door classification and `verify:static` (not `verify:runtime` or screenshot uploads).
-  - **Visual user-flow state-chart skill (`state-chart`):** not yet included.
+- **What is not built in `v0.2.x`:**
+  - **Formal verification & UI fuzzing:** poteto's talk mentions experimenting with TLA+, Lean, and Bombadil UI property fuzzing; `potetobuild` focuses on deterministic lint, dead-code, boundary, test, and scripted runtime checks.
+  - **Autonomous merge factory & CI runtime uploads:** poteto explicitly notes that auto-fuzzing every release, auto-opening fix PRs, and auto-merging only come *after* the inner loop stops generating slop. `potetobuild` stops at verification and PR gating; its starter CI workflow runs one-way-door classification and `verify:static` (not `verify:runtime` or screenshot uploads).
+  - **Dedicated interactive `state-chart` skill & skill eval harness:** `proof.md` can render a Mermaid `flowDiagram`, while a standalone `state-chart` skill and automated skill-eval harness are not included yet.
   - **Stack & harness assumptions:** built around TypeScript/JavaScript + npm + ESLint 9 flat config. All CLI checks and four skills (`pb-bootstrap`, `pb-verify`, `pb-ratchet`, `pb-no-comments`) work across any harness, while `pb-grade` currently dispatches T3 Code's `delegate_task` tool.
 
 ---
@@ -169,23 +169,27 @@ To be clear about current boundaries and scope:
   - Any `skills/*/SKILL.md` directories pass frontmatter validation (`name`, `description`, `disable-model-invocation: true`).
   - `package.json` (when present) defines both `verify:static` and `verify:runtime`.
 
-#### 4. Runtime Verification & Proof Bundles (`potetobuild/verify`, `src/verify/index.ts`, `src/core/proof.ts`)
+#### 4. Runtime Verification & Human-First Visual Proof Bundles (`potetobuild/verify`, `src/verify/index.ts`, `src/core/proof.ts`)
 - **Process lifecycle helpers**:
   - `startManagedProcess`: spawns commands in a detached process group on POSIX, streams stdout/stderr to a log file, merges `options.env` onto `process.env` (deleting keys set to `undefined`), and supports `inheritEnv: false` for a clean `{}` environment.
   - `stopManagedProcess`: sends `SIGTERM` to the full process group, waits `graceMs`, and escalates to `SIGKILL` if still alive.
   - `waitForHttpReady` and `waitForLogPattern`: poll readiness with timeouts.
-- **Proof Bundles**:
+- **Visual Proof Bundles**:
   - `createProofRun(baseArtifactsDir, repoName, runLabel)` creates a timestamped run directory under `.verify/artifacts/<timestamp>/`, records `saveArtifact(...)` entries and checks with `CheckStatus` (`"PASS" | "FAIL" | "SKIPPED"`), writes `proof.json` and `proof.md` (`renderProofMarkdown`), validates everything with `validateProofBundle`, and updates `.verify/artifacts/latest/`.
-  - `SKIPPED` checks require a non-empty `details` reason, and `overallStatus` automatically evaluates to `"FAIL"` if any check failed or every check was `SKIPPED` (`0` passing checks). `validateProofBundle` also enforces `isSubpath` artifact containment and non-empty artifact files.
+  - `describeHumanVerdict(bundle)` derives a plain-English callout at the top of `proof.md` (`SAFE TO MERGE`, `NEEDS YOUR REVIEW`, `PASS WITH SKIPPED CHECKS`, `CHECKS PASSED`, or `DO NOT MERGE`) alongside indented `doorsReasons` items beneath `Door Classification` when set.
+  - `renderProofMarkdown` emits a `## Visual Proof` section before `## Checks` whenever `screenshot` artifacts (embedded with segment-encoded relative image links) or an optional Mermaid `flowDiagram` are present.
+  - `SKIPPED` checks require a `details` reason (at least 5 non-whitespace characters), `overallStatus` evaluates to `"FAIL"` if any check failed or every check was skipped, and `validateProofBundle` validates `doorsStatus`, `doorsReasons`, `flowDiagram` (rejecting empty strings or triple backticks), `isSubpath` artifact containment, and non-empty artifact files.
 
 #### 5. One-Way-Door PR Classifier & CI Workflow (`src/core/doors.ts`, `templates/github/potetobuild-ci.yml`)
 - `evaluateOneWayDoors` inspects changed files (and unified diffs when rules define `contentPatterns`) and returns `TWO_WAY_DOOR` (exit `0`), `HUMAN_REVIEW_REQUIRED` (exit `2`, matched by `path` or `unverified-content` when diff text is unavailable), or error (exit `1`).
+- Starter `.verify/one-way-doors.yml` flags `knip.json` and `knip.config.*` alongside dependencies, verification configs, billing/auth paths, DB migrations, and destructive SQL patterns.
 - `templates/github/potetobuild-ci.yml` protects against self-bypassing PRs in two stages:
   1. Before `npm ci` runs install scripts, diffs `package.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `.npmrc`, and `.github/workflows/potetobuild-ci.yml` against `origin/${BASE_REF}...HEAD` and blocks without the `one-way-door-approved` label.
   2. Extracts `origin/${BASE_REF}:.verify/one-way-doors.yml` (falling back to `.verify/one-way-doors.yml` if newly added), runs `check-doors --base origin/${BASE_REF}`, blocks `HUMAN_REVIEW_REQUIRED` (exit `2`) without `one-way-door-approved`, and then runs `npm run verify:static`.
 
-#### 6. Skill Installer (`src/core/skills.ts`)
-- `installSkills` validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`.
+#### 6. Dead-Code Integration (`knip`) & Skill Installer (`src/cli/index.ts`, `src/core/skills.ts`)
+- **`knip` detection in `potetobuild init`**: when `knip` is listed in `dependencies`/`devDependencies` and neither `check:deadcode` nor `knip` exists in `scripts`, `init` adds `"check:deadcode": "knip"` and wires it into `verify:static` (or reuses an existing `knip` / `check:deadcode` script). Otherwise it leaves `verify:static` unbroken and emits an optional `knip` install note. `potetobuild` itself enables `knip` via `knip.json` and `npm run check:deadcode`.
+- **`installSkills`**: validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`.
 
 ---
 
@@ -212,4 +216,4 @@ Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED
 npm run verify
 ```
 
-This runs `verify:static` (`typecheck`, `build`, `lint`, `check:repo`, `check:boundaries` with `--strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app and executes 7 red-to-green mutation proofs (including headless Chromium checks) and writes a Proof Bundle to `.verify/artifacts/latest/proof.md` (`.verify/artifacts/` is gitignored).
+This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries` with `--strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app and executes 7 red-to-green mutation proofs (including headless Chromium checks) and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md` (`.verify/artifacts/` is gitignored).

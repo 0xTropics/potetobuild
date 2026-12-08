@@ -2,7 +2,7 @@ import path from "node:path";
 import type { Rule } from "eslint";
 import { compileGlobMatcher } from "../../core/glob.js";
 
-export interface NoFootgunsOptions {
+interface NoFootgunsOptions {
   rootDir?: string;
   banTimers?: boolean;
   banUseEffect?: boolean;

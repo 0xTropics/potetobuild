@@ -365,5 +365,29 @@ console.log("PARENT_STARTED:" + child.pid);
     });
     const skipRes = skippedOnlyRun.finalize();
     expect(skipRes.bundle.overallStatus).toBe("FAIL");
+
+    const visualRun = createProofRun(baseArtifacts, "demo", "visual-run");
+    visualRun.saveArtifact("shots/fixed screen.png", "PNG", "Checkout screenshot", "screenshot");
+    visualRun.addCheck({
+      id: "checkout",
+      name: "Checkout works",
+      kind: "runtime",
+      status: "PASS",
+    });
+    const visualRes = visualRun.finalize({
+      doorsStatus: "HUMAN_REVIEW_REQUIRED",
+      doorsReasons: ["supabase/migrations/001.sql — Database schema migrations"],
+      flowDiagram: "flowchart LR\n  A[Start] --> B[Done]",
+    });
+    const diskJson = JSON.parse(fs.readFileSync(visualRes.proofJsonPath, "utf8")) as {
+      doorsReasons?: string[];
+      flowDiagram?: string;
+    };
+    expect(diskJson.doorsReasons).toEqual(["supabase/migrations/001.sql — Database schema migrations"]);
+    expect(diskJson.flowDiagram).toBe("flowchart LR\n  A[Start] --> B[Done]");
+    const diskMd = fs.readFileSync(visualRes.proofMdPath, "utf8");
+    expect(diskMd).toContain("NEEDS YOUR REVIEW — Touches high-impact areas");
+    expect(diskMd).toContain("![Checkout screenshot](shots/fixed%20screen.png)");
+    expect(diskMd).toContain("```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```");
   });
 });

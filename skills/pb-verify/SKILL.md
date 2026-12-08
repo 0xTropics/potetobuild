@@ -24,5 +24,5 @@ Done means proven. Unit tests and compilation alone do not prove user-facing beh
    - Verify no orphan processes or ports remain after teardown.
 
 4. **Validate and report Proof Bundle:**
-   - Run `npx potetobuild proof-summary --run-dir .verify/artifacts/latest`.
+   - Run `npx potetobuild proof-summary --run-dir .verify/artifacts/latest` (`proof.md` leads with the plain-English verdict, any flagged `doorsReasons`, inline screenshot previews, and an optional Mermaid user-flow diagram).
    - Link `.verify/artifacts/latest/proof.md` and all proof artifacts (screenshots, logs) in your report. Never claim pass without running the checks after the final edit.

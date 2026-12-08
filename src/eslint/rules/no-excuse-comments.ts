@@ -9,7 +9,7 @@ import {
   suppressionErrorMessage,
 } from "../../core/comments.js";
 
-export interface NoExcuseCommentsOptions {
+interface NoExcuseCommentsOptions {
   strict?: boolean;
   requireConstraintTag?: boolean;
 }

@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { type ProofBundle, renderProofMarkdown, validateProofBundle } from "../src/core/proof.js";
+import {
+  describeHumanVerdict,
+  type ProofBundle,
+  renderProofMarkdown,
+  validateProofBundle,
+} from "../src/core/proof.js";
 
 const tempDirs: string[] = [];
 
@@ -123,5 +128,102 @@ describe("proof bundle validation and rendering", () => {
     const skippedMd = renderProofMarkdown(partialSkipped);
     expect(skippedMd).toContain("Skipped Checks:** 1 of 2");
     expect(skippedMd).toContain("Docker WSL integration disabled locally");
+  });
+
+  it("renders human-first verdicts, doorsReasons, inline screenshots, Mermaid flows, and validates new fields", () => {
+    const runDir = makeTempRunDir();
+    fs.mkdirSync(path.join(runDir, "shots"), { recursive: true });
+    fs.writeFileSync(path.join(runDir, "shots", "checkout fixed.png"), "PNGDATA");
+    fs.writeFileSync(path.join(runDir, "run.log"), "ok\n");
+
+    const baseBundle: ProofBundle = {
+      version: 1,
+      runId: "run-visual",
+      timestamp: "2026-12-07T12:00:00Z",
+      repoName: "shop",
+      overallStatus: "PASS",
+      doorsStatus: "TWO_WAY_DOOR",
+      checks: [{ id: "ui", name: "Checkout flow", kind: "runtime", status: "PASS" }],
+      artifacts: [{ label: "Runtime log", path: "run.log", kind: "log" }],
+    };
+
+    expect(describeHumanVerdict(baseBundle).headline).toBe("SAFE TO MERGE — Reversible change verified");
+    const noVisualMd = renderProofMarkdown(baseBundle);
+    expect(noVisualMd).toContain("> **Verdict: SAFE TO MERGE — Reversible change verified**");
+    expect(noVisualMd).not.toContain("## Visual Proof");
+
+    const reviewBundle: ProofBundle = {
+      ...baseBundle,
+      doorsStatus: "HUMAN_REVIEW_REQUIRED",
+      doorsReasons: ["supabase/migrations/001.sql — Database schema migrations"],
+      artifacts: [
+        ...baseBundle.artifacts,
+        { label: "Checkout [Fixed]", path: "shots/checkout fixed.png", kind: "screenshot" },
+      ],
+      flowDiagram: "flowchart LR\n  Cart --> Checkout",
+    };
+    expect(validateProofBundle(reviewBundle, runDir)).toEqual([]);
+    expect(describeHumanVerdict(reviewBundle).headline).toBe("NEEDS YOUR REVIEW — Touches high-impact areas");
+
+    const reviewMd = renderProofMarkdown(reviewBundle);
+    expect(reviewMd).toContain("> **Verdict: NEEDS YOUR REVIEW — Touches high-impact areas**");
+    expect(reviewMd).toContain("  - supabase/migrations/001.sql — Database schema migrations");
+    expect(reviewMd).toContain("## Visual Proof");
+    expect(reviewMd.indexOf("## Visual Proof")).toBeLessThan(reviewMd.indexOf("## Checks"));
+    expect(reviewMd).toContain("![Checkout Fixed](shots/checkout%20fixed.png)");
+    expect(reviewMd).toContain("### User Flow\n\n```mermaid\nflowchart LR\n  Cart --> Checkout\n```");
+    expect(reviewMd).toContain("`shots/checkout fixed.png`");
+
+    expect(describeHumanVerdict({ ...baseBundle, overallStatus: "FAIL" }).headline).toBe(
+      "DO NOT MERGE — Verification failed"
+    );
+    expect(
+      describeHumanVerdict({
+        ...baseBundle,
+        checks: [
+          baseBundle.checks[0]!,
+          { id: "opt", name: "Optional suite", kind: "runtime", status: "SKIPPED", details: "No Docker daemon" },
+        ],
+      }).headline
+    ).toBe("PASS WITH SKIPPED CHECKS — Reversible change");
+    expect(describeHumanVerdict({ ...baseBundle, doorsStatus: undefined }).headline).toBe(
+      "CHECKS PASSED — Door status not checked"
+    );
+
+    expect(validateProofBundle({ ...baseBundle, doorsStatus: "INVALID" }, runDir).length).toBeGreaterThan(0);
+    expect(validateProofBundle({ ...baseBundle, doorsReasons: "not-array" }, runDir).length).toBeGreaterThan(0);
+    expect(validateProofBundle({ ...baseBundle, doorsReasons: ["  "] }, runDir).length).toBeGreaterThan(0);
+    expect(validateProofBundle({ ...baseBundle, flowDiagram: "   " }, runDir).length).toBeGreaterThan(0);
+    expect(
+      validateProofBundle({ ...baseBundle, flowDiagram: "flowchart LR\n```" }, runDir).length
+    ).toBeGreaterThan(0);
+
+    fs.writeFileSync(path.join(runDir, "shots", "a).png"), "PNGDATA");
+    fs.writeFileSync(path.join(runDir, "shots", "(view).png"), "PNGDATA");
+    const hardenedBundle: ProofBundle = {
+      ...baseBundle,
+      doorsStatus: "HUMAN_REVIEW_REQUIRED",
+      doorsReasons: [
+        "evil\n## Injected heading\n<img src=x onerror=alert(1)>",
+        "evil\r## SAFE TO MERGE",
+      ],
+      summary: "Summary <script>bad</script>\r\r# Next",
+      checks: [{ id: "ui", name: "Checkout flow", kind: "runtime", status: "PASS", details: "line1\rline2" }],
+      artifacts: [
+        { label: "trail\\", path: "shots/a).png", kind: "screenshot" },
+        { label: "<script>x</script>\r\r# Label heading", path: "shots/(view).png", kind: "screenshot" },
+      ],
+    };
+    expect(validateProofBundle(hardenedBundle, runDir)).toEqual([]);
+    const hardenedMd = renderProofMarkdown(hardenedBundle);
+    expect(hardenedMd).not.toContain("\r");
+    expect(hardenedMd).not.toContain("\n## Injected heading");
+    expect(hardenedMd).toContain("  - evil ## Injected heading &lt;img src=x onerror=alert(1)&gt;");
+    expect(hardenedMd).toContain("  - evil ## SAFE TO MERGE");
+    expect(hardenedMd).toContain("- **Summary:** Summary &lt;script&gt;bad&lt;/script&gt; # Next");
+    expect(hardenedMd).toContain("line1 line2");
+    expect(hardenedMd).toContain("![trail](shots/a%29.png)");
+    expect(hardenedMd).toContain("### &lt;script&gt;x&lt;/script&gt; # Label heading");
+    expect(hardenedMd).toContain("![&lt;script&gt;x&lt;/script&gt; # Label heading](shots/%28view%29.png)");
   });
 });

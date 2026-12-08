@@ -18,10 +18,11 @@ Set up Layers 1-3 of the trust pyramid in the target repository before trusting 
    - Run `potetobuild init --stack <nextjs|node|generic>` (or write/update `.verify/boundaries.json`, `.verify/one-way-doors.yml`, `.verify/feature-map.md`, `.verify/runtime.mjs`, `.github/pull_request_template.md`, and `.github/workflows/potetobuild-ci.yml` to match repo conventions).
    - Keep `AGENTS.md` lean (`<= 120` lines) with exact commands, boundaries, and pointers; create `CLAUDE.md` with `@AGENTS.md`.
    - Wire `potetobuild/eslint` (`no-cross-boundary-imports`, `no-footguns`, `no-excuse-comments`) into `eslint.config.*`; allowlist justified pre-existing product/UI timers in `allowTimersInFiles` while keeping `banTimers: true` on new files.
+   - When `knip` is appropriate for the repo, configure `knip.json` + `"check:deadcode": "knip"` so unused files and exports fail in `verify:static`.
 
 3. **Author concrete verification:**
    - Replace `<fill ...>` placeholders in `.verify/feature-map.md` with real features (`**Reach:**` and `**Proof:**`) so `check-repo` passes.
-   - Implement `.verify/runtime.mjs` using `potetobuild/verify` helpers (`startManagedProcess`, `waitForHttpReady`, `stopManagedProcess`, `createProofRun`), keeping local runs offline-isolated (fake/local DB URLs and non-localhost browser request blocking), replacing `starter-unconfigured` with real PASS/FAIL checks (plus `SKIPPED` with an explicit reason only for env-gated suites when a local prerequisite like Docker or hosted secrets is absent), and always tearing down spawned processes in `finally`.
+   - Implement `.verify/runtime.mjs` using `potetobuild/verify` helpers (`startManagedProcess`, `waitForHttpReady`, `stopManagedProcess`, `createProofRun`), keeping local runs offline-isolated (fake/local DB URLs and non-localhost browser request blocking), replacing `starter-unconfigured` with real PASS/FAIL checks (plus `SKIPPED` with an explicit reason only for env-gated suites when a local prerequisite like Docker or hosted secrets is absent), recording screenshot artifacts, `doorsReasons`, and an optional Mermaid `flowDiagram` on `finalize(...)`, and always tearing down spawned processes in `finally`.
    - Wire `verify:static` and `verify:runtime` scripts into `package.json`.
 
 4. **Execute end-to-end before finishing:**
