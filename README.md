@@ -58,11 +58,11 @@ Instead of forcing heavy background prompts onto every small edit, `potetobuild`
 
 ## Getting Started (Let Your Agent Do the Setup)
 
-### Recommended path (agent-driven setup)
+If you prefer not to write boundary rules or test harnesses by hand, install the skills once on your machine and let your coding agent set up each repository for you.
 
-If you prefer not to edit boundary configs or test scripts by hand, install the skills once and let your coding agent run the setup:
+### One-time machine setup
 
-1. **Install the skills on your machine (one time):**
+Clone and build `potetobuild`, then install its 5 opt-in skills across Claude, Antigravity, and Cursor:
 
 ```bash
 git clone https://github.com/0xTropics/potetobuild.git
@@ -72,21 +72,60 @@ node dist/cli/index.js install-skills --target all --dry-run
 node dist/cli/index.js install-skills --target all
 ```
 
-2. **Add `potetobuild` to your project's dev tools:**
+*(Note: verify that legacy always-on prompt plugins/hooks are turned off in your agent harness so they don't compete with these on-demand skills.)*
+
+### Option A: Greenfield setup (brand-new project)
+
+Do not run `pb-bootstrap` on a completely empty directory — wait until a minimal runnable skeleton exists so strict boundaries and `.verify/runtime.mjs` immediately validate real code instead of placeholders.
+
+1. **Create the repository and connect GitHub:** create an empty local repo with an empty initial commit and push `main` so your framework scaffolder still sees an empty folder while GitHub Actions has a base branch to compare PRs against:
+
+```bash
+git init -b main
+git remote add origin <your-github-repo-url>
+git commit --allow-empty -m "Initial commit"
+git push -u origin main
+```
+
+2. **Brainstorm and save your spec (fresh thread):** define the product goals, target users, tech stack, 3–5 core user flows, folder boundaries (e.g., `src/client`, `src/server`, `src/shared`), and any high-risk areas (auth, payments, database schema, deploys). Save this concisely (for example in `docs/spec.md`).
+3. **Scaffold a minimal walking skeleton (commit and push to `main`):** initialize your framework (Next.js / TypeScript / ESLint 9 / tests / optional `knip` and Playwright), install `potetobuild` (`npm install -D github:0xTropics/potetobuild`), create your top-level layer folders, and verify one minimal working route or page runs.
+4. **Run `pb-bootstrap` on PR #1 (fresh thread on a branch):** create a branch (for example `chore/potetobuild-bootstrap`) and tell your agent:
+
+> Run `pb-bootstrap` on this repo.
+
+Your agent inspects the skeleton, configures `.verify/boundaries.json`, `.verify/one-way-doors.yml`, CI workflows, `.verify/feature-map.md`, and `.verify/runtime.mjs` (producing `.verify/artifacts/latest/proof.md`), and verifies everything passes.
+5. **Review and merge PR #1:** open `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md` to confirm they match what you care about. Open the PR on GitHub — CI will flag it as needing human review (because it adds workflow and package configs); add the `one-way-door-approved` label once satisfied, wait for green checks, and merge.
+
+### Option B: Brownfield setup (existing project)
+
+1. **Start from a clean branch:** pull your latest default branch and create a dedicated setup branch (for example `chore/potetobuild-bootstrap`).
+2. **Add `potetobuild` as a dev dependency:**
 
 ```bash
 npm install -D github:0xTropics/potetobuild
 ```
 
-3. **Ask your agent to bootstrap the repo:** tell your AI assistant in T3 Code (or Claude Code / Antigravity):
+*(Optionally install `knip` via `npm install -D knip` if you want unused files and exports checked automatically.)*
+3. **Run `pb-bootstrap` (fresh thread on that branch):** tell your agent:
 
 > Run `pb-bootstrap` on this repo.
 
-Your agent inspects the project, sets up `.verify/` guardrails, wires lint and CI checks, fills in `.verify/feature-map.md` and `.verify/runtime.mjs` tailored to your app, and runs them end to end before reporting back.
+Your agent will inspect the existing codebase and handle setup cleanly without breaking your current app:
+   - Reads `package.json`, `tsconfig.json`, ESLint config, directory layout, and existing sensitive paths (migrations, billing, auth, deploys).
+   - Wires `potetobuild/eslint` while allowlisting justified pre-existing timers (`allowTimersInFiles`) and keeping `banTimers: true` on new files (or notes if your repo needs an ESLint 9 flat-config upgrade first).
+   - Wires `check:deadcode` if `knip` is installed, keeps `AGENTS.md` at `<= 120` lines (moving bulky docs under `docs/` if needed), and links `CLAUDE.md`.
+   - Documents 3–5 real existing user flows in `.verify/feature-map.md` and builds an offline-isolated `.verify/runtime.mjs` that boots the app locally, verifies real behavior, and writes `.verify/artifacts/latest/proof.md`.
+4. **Review and merge the bootstrap PR:** read `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md`, open the PR on GitHub, add the `one-way-door-approved` label once checks pass, and merge.
 
-4. **Review the two human files:** open `.verify/feature-map.md` (does it list the user flows you care about in plain English?) and `.verify/one-way-doors.yml` (does it cover payments, logins, database changes, or other areas where you want an explicit pause?).
+### Day-to-day feature loop (greenfield and brownfield)
 
-5. **Whenever you finish a feature or want a double-check:** ask your agent to run `pb-verify`, then `pb-grade` for an independent second opinion.
+Once bootstrapped, use the same lean loop for every feature or bug fix (one fresh thread + branch per task):
+
+1. **Build normally** on a new branch off your default branch (updating `.verify/feature-map.md` and `.verify/runtime.mjs` whenever user flows change).
+2. **Run `pb-verify`** when finished, then inspect `.verify/artifacts/latest/proof.md` (verdict banner, flagged doors, inline screenshots, and user-flow diagram).
+3. **Run `pb-grade`** for an independent cross-model review with zero builder memory; fix any real findings.
+4. **Run `pb-ratchet` (and `pb-no-comments`)** whenever you or a reviewer catch a repeatable bug or leftover workaround so it becomes a permanent check.
+5. **Open the PR on GitHub:** routine reversible changes pass CI automatically; high-impact changes pause until you add `one-way-door-approved`.
 
 <details>
 <summary>Manual CLI setup (for developers)</summary>
