@@ -23,3 +23,7 @@ Comments rot quickly and agents use prose comments to rationalize quick fixes in
 
 4. **Re-verify:**
    - Run `npm run verify:static` to ensure lint, boundaries, typecheck, and tests pass cleanly.
+
+## What's next
+- Run `pb-verify` to refresh the Proof Bundle for the cleaned files, then `pb-grade` before opening the PR.
+- If a deleted comment hid a mistake that could repeat, run `pb-ratchet` to turn it into a check.

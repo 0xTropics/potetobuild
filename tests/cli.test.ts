@@ -648,4 +648,96 @@ describe("potetobuild CLI", () => {
     expect(starterJson.doorsStatus).toBe("HUMAN_REVIEW_REQUIRED");
     expect(starterJson.doorsReasons?.some((r) => r.includes("supabase/migrations/001.sql"))).toBe(true);
   });
+
+  it("init wires next typegen into the Next.js typecheck script without clobbering custom scripts", () => {
+    const NEXT_TYPECHECK = "next typegen && tsc --noEmit";
+    const initNext = (
+      pkg: Record<string, unknown>,
+      options: { tsconfig?: boolean; args?: string[] } = {}
+    ): { scripts: Record<string, string>; notes: string[]; packageStatus?: string } => {
+      const dir = makeTempDir("pb-next-typecheck-");
+      fs.writeFileSync(path.join(dir, "next.config.ts"), "export default {};\n");
+      if (options.tsconfig !== false) {
+        fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: {} }));
+      }
+      fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "next-app", ...pkg }));
+      const logs: string[] = [];
+      const spy = vi.spyOn(console, "log").mockImplementation((m: unknown) => logs.push(String(m)));
+      try {
+        expect(runCli(["init", dir, "--json", ...(options.args ?? [])])).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+      const out = JSON.parse(logs.join("\n")) as {
+        stack: string;
+        notes?: string[];
+        files: Array<{ file: string; status: string }>;
+      };
+      expect(out.stack).toBe("nextjs");
+      const written = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as {
+        scripts?: Record<string, string>;
+      };
+      return {
+        scripts: written.scripts ?? {},
+        notes: out.notes ?? [],
+        packageStatus: out.files.find((f) => f.file === "package.json")?.status,
+      };
+    };
+
+    const missing = initNext({ dependencies: { next: "16.0.1" }, scripts: { build: "next build" } });
+    expect(missing.scripts.typecheck).toBe(NEXT_TYPECHECK);
+    expect(missing.scripts["verify:static"]).toBe(
+      "npm run typecheck && npm run build && npm run check:repo && npm run check:boundaries"
+    );
+    expect(missing.notes.some((n) => n.includes(NEXT_TYPECHECK) && n.includes("next-env.d.ts"))).toBe(true);
+
+    const plain = initNext({ dependencies: { next: "^15.5.0" }, scripts: { typecheck: "tsc --noEmit" } });
+    expect(plain.scripts.typecheck).toBe(NEXT_TYPECHECK);
+
+    const plainAltKey = initNext({ scripts: { "type-check": " tsc  --noEmit " } });
+    expect(plainAltKey.scripts["type-check"]).toBe(NEXT_TYPECHECK);
+    expect(plainAltKey.scripts.typecheck).toBeUndefined();
+    expect(plainAltKey.scripts["verify:static"]).toMatch(/^npm run type-check && /);
+
+    const custom = "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json";
+    const preserved = initNext({ scripts: { typecheck: custom } });
+    expect(preserved.scripts.typecheck).toBe(custom);
+    expect(preserved.notes.some((n) => n.includes("next typegen") && /custom/i.test(n))).toBe(true);
+
+    const forced = initNext({ scripts: { typecheck: custom } }, { args: ["--force"] });
+    expect(forced.scripts.typecheck).toBe(custom);
+
+    const alreadyWired = initNext({ scripts: { typecheck: "next typegen && tsc --noEmit --pretty" } });
+    expect(alreadyWired.scripts.typecheck).toBe("next typegen && tsc --noEmit --pretty");
+    expect(alreadyWired.notes.some((n) => n.includes("next typegen"))).toBe(false);
+
+    const oldNext = initNext({ dependencies: { next: "14.2.3" }, scripts: { typecheck: "tsc --noEmit" } });
+    expect(oldNext.scripts.typecheck).toBe("tsc --noEmit");
+    expect(oldNext.notes.some((n) => n.includes("next typegen") && n.includes("15.5"))).toBe(true);
+
+    const javascriptOnly = initNext({ scripts: { build: "next build" } }, { tsconfig: false });
+    expect(javascriptOnly.scripts.typecheck).toBeUndefined();
+
+    const dryRun = initNext({ scripts: { typecheck: "tsc --noEmit" } }, { args: ["--dry-run"] });
+    expect(dryRun.scripts.typecheck).toBe("tsc --noEmit");
+    expect(dryRun.packageStatus).toBe("would-update");
+
+    const nodeRepo = makeTempDir("pb-node-typecheck-");
+    fs.writeFileSync(path.join(nodeRepo, "tsconfig.json"), JSON.stringify({ compilerOptions: {} }));
+    fs.writeFileSync(
+      path.join(nodeRepo, "package.json"),
+      JSON.stringify({ name: "node-app", scripts: { typecheck: "tsc --noEmit" } })
+    );
+    expect(runCli(["init", nodeRepo, "--stack", "node"])).toBe(0);
+    const nodePkg = JSON.parse(fs.readFileSync(path.join(nodeRepo, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(nodePkg.scripts.typecheck).toBe("tsc --noEmit");
+
+    const bootstrapSkill = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../skills/pb-bootstrap/SKILL.md"),
+      "utf8"
+    );
+    expect(bootstrapSkill).toContain(NEXT_TYPECHECK);
+  });
 });

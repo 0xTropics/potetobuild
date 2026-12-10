@@ -5,10 +5,18 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkBoundariesWithReport, parseBoundariesConfig } from "../core/boundaries.js";
-import { type DiffInput, evaluateOneWayDoors, parseOneWayDoorsConfig } from "../core/doors.js";
+import { type DiffInput, type DoorEvaluationResult, evaluateOneWayDoors, parseOneWayDoorsConfig } from "../core/doors.js";
 import { type ProofBundle, renderProofMarkdown, validateProofBundle } from "../core/proof.js";
 import { checkRepoStructure } from "../core/repo-check.js";
 import { installSkills, type SkillTargetName } from "../core/skills.js";
+import {
+  type RepoGitFacts,
+  classifyRepoStatus,
+  isProofArtifactPath,
+  readProofFacts,
+  readRepoFileFacts,
+  renderRepoStatusText,
+} from "../core/status.js";
 
 type StackKind = "nextjs" | "node" | "generic";
 
@@ -60,6 +68,13 @@ const SCHEMAS: Record<string, CommandSchema> = {
     name: "proof-summary",
     usage: "potetobuild proof-summary --run-dir <dir> [--json]",
     valueFlags: ["run-dir"],
+    boolFlags: ["json"],
+    maxPositional: 1,
+  },
+  status: {
+    name: "status",
+    usage: "potetobuild status [dir] [--base <ref>] [--json]",
+    valueFlags: ["base"],
     boolFlags: ["json"],
     maxPositional: 1,
   },
@@ -416,6 +431,54 @@ function findLegacyEslintConfig(targetDir: string): string | null {
   return candidates.find((file) => fs.existsSync(path.join(targetDir, file))) ?? null;
 }
 
+const NEXT_TYPECHECK_SCRIPT = "next typegen && tsc --noEmit";
+
+function detectNextMajor(deps: Record<string, string>, devDeps: Record<string, string>): number | null {
+  const spec = deps.next ?? devDeps.next;
+  if (typeof spec !== "string") return null;
+  const match = /(\d+)(?:\.|$)/.exec(spec);
+  return match ? Number.parseInt(match[1]!, 10) : null;
+}
+
+/**
+ * Decide how `init` should treat the Next.js typecheck script: wire `next typegen` in front of a missing or
+ * plain `tsc --noEmit` script, and leave any other script untouched with a note.
+ */
+function planNextTypecheckScript(
+  scripts: Record<string, string>,
+  options: { hasTsconfig: boolean; nextMajor: number | null }
+): { key: string; value: string | null; note: string | null } | null {
+  const key = hasNonEmptyScript(scripts, "typecheck")
+    ? "typecheck"
+    : hasNonEmptyScript(scripts, "type-check")
+      ? "type-check"
+      : null;
+  if (key === null && !options.hasTsconfig) return null;
+  const current = key === null ? null : scripts[key]!.trim().replace(/\s+/g, " ");
+  if (current !== null && /\bnext\s+typegen\b/.test(current)) return null;
+
+  const scriptKey = key ?? "typecheck";
+  if (options.nextMajor !== null && options.nextMajor < 15) {
+    return {
+      key: scriptKey,
+      value: null,
+      note: `Detected next@${options.nextMajor}; \`next typegen\` needs Next.js 15.5+, so the '${scriptKey}' script was left as is. After upgrading, use '${NEXT_TYPECHECK_SCRIPT}' so fresh checkouts regenerate the gitignored next-env.d.ts before tsc runs.`,
+    };
+  }
+  if (current !== null && current !== "tsc --noEmit") {
+    return {
+      key: scriptKey,
+      value: null,
+      note: `Kept custom '${scriptKey}' script unchanged; prefix it with \`next typegen &&\` so fresh checkouts regenerate the gitignored next-env.d.ts (static asset import types) before tsc runs.`,
+    };
+  }
+  return {
+    key: scriptKey,
+    value: NEXT_TYPECHECK_SCRIPT,
+    note: `Set '${scriptKey}' to '${NEXT_TYPECHECK_SCRIPT}' (needs Next.js 15.5+) so fresh checkouts regenerate the gitignored next-env.d.ts before tsc runs.`,
+  };
+}
+
 function detectEslintMajor(deps: Record<string, string>, devDeps: Record<string, string>): number | null {
   const spec = devDeps.eslint ?? deps.eslint;
   if (typeof spec !== "string") return null;
@@ -543,8 +606,17 @@ function cmdInit(args: string[]): number {
       );
     }
 
-    const existingScripts = parsedPkg.scripts ?? {};
-    if (!existingScripts.typecheck && !existingScripts["type-check"] && fs.existsSync(path.join(targetDir, "tsconfig.json"))) {
+    const hasTsconfig = fs.existsSync(path.join(targetDir, "tsconfig.json"));
+    const nextTypecheck =
+      stack === "nextjs"
+        ? planNextTypecheckScript(parsedPkg.scripts ?? {}, { hasTsconfig, nextMajor: detectNextMajor(deps, devDeps) })
+        : null;
+    if (nextTypecheck?.note) notes.push(nextTypecheck.note);
+    const existingScripts =
+      nextTypecheck?.value != null
+        ? { ...(parsedPkg.scripts ?? {}), [nextTypecheck.key]: nextTypecheck.value }
+        : (parsedPkg.scripts ?? {});
+    if (stack !== "nextjs" && !existingScripts.typecheck && !existingScripts["type-check"] && hasTsconfig) {
       notes.push(
         "Found tsconfig.json without a 'typecheck' or 'type-check' script; add `'typecheck': 'tsc --noEmit'` so verify:static typechecks the repo."
       );
@@ -585,6 +657,7 @@ function cmdInit(args: string[]): number {
     };
 
     nextScripts = { ...existingScripts };
+    pkgChanged = nextTypecheck?.value != null;
     for (const [key, cmd] of Object.entries(desiredScripts)) {
       if (nextScripts[key] === undefined || (force && nextScripts[key] !== cmd)) {
         nextScripts[key] = cmd;
@@ -919,6 +992,121 @@ function cmdCheckDoors(args: string[]): number {
   return result.classification === "HUMAN_REVIEW_REQUIRED" ? 2 : 0;
 }
 
+function countRevisions(cwd: string, range: string): number {
+  const res = runGitText(cwd, ["rev-list", "--count", range]);
+  const count = res.ok ? Number.parseInt(res.stdout.trim(), 10) : 0;
+  return Number.isNaN(count) ? 0 : count;
+}
+
+function collectGitStatusFacts(
+  dir: string,
+  baseArg: string | undefined
+): { git: RepoGitFacts; workRoot: string; workFiles: string[]; diffByFile: Record<string, DiffInput> } {
+  const insideGit = runGitText(dir, ["rev-parse", "--is-inside-work-tree"]);
+  if (!insideGit.ok || insideGit.stdout.trim() !== "true") {
+    if (baseArg !== undefined) {
+      throw new Error(`--base '${baseArg}' requires a git working tree.`);
+    }
+    return {
+      git: {
+        isGitRepo: false,
+        hasCommits: false,
+        branch: null,
+        defaultBranch: null,
+        baseRef: null,
+        linkedWorktree: false,
+        upstreamGone: false,
+        uncommittedFiles: 0,
+        commitsAhead: 0,
+        commitsBehind: 0,
+      },
+      workRoot: dir,
+      workFiles: [],
+      diffByFile: {},
+    };
+  }
+
+  const hasCommits = runGitText(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok;
+  const branchRes = runGitText(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : null;
+  const toplevel = runGitText(dir, ["rev-parse", "--show-toplevel"]);
+  const workRoot = toplevel.ok && toplevel.stdout.trim() ? toplevel.stdout.trim() : dir;
+
+  const gitDir = runGitText(dir, ["rev-parse", "--git-dir"]);
+  const commonDir = runGitText(dir, ["rev-parse", "--git-common-dir"]);
+  const linkedWorktree =
+    gitDir.ok && commonDir.ok && path.resolve(dir, gitDir.stdout.trim()) !== path.resolve(dir, commonDir.stdout.trim());
+
+  const upstreamTrack =
+    branch === null ? "" : runGitText(dir, ["for-each-ref", "--format=%(upstream:track)", `refs/heads/${branch}`]).stdout;
+
+  const { files, diffByFile, baseRefUsed } = resolveChangedFilesAndDiffs(dir, baseArg, undefined);
+  const uncommitted = new Set(
+    parsePorcelainZ(execFileSync("git", ["status", "--porcelain", "-uall", "-z"], { cwd: dir })).filter(
+      (file) => !isProofArtifactPath(file)
+    )
+  );
+  const baseRef = baseRefUsed ?? null;
+
+  return {
+    git: {
+      isGitRepo: true,
+      hasCommits,
+      branch,
+      defaultBranch: detectDefaultBranchName(dir),
+      baseRef,
+      linkedWorktree,
+      upstreamGone: upstreamTrack.includes("[gone]"),
+      uncommittedFiles: uncommitted.size,
+      commitsAhead: baseRef && hasCommits ? countRevisions(dir, `${baseRef}..HEAD`) : 0,
+      commitsBehind: baseRef && hasCommits ? countRevisions(dir, `HEAD..${baseRef}`) : 0,
+    },
+    workRoot,
+    workFiles: files.filter((file) => !isProofArtifactPath(file)),
+    diffByFile,
+  };
+}
+
+function cmdStatus(args: string[]): number {
+  const schema = SCHEMAS.status!;
+  const flags = parseCommandArgs(args, schema);
+  if (flags.help) {
+    console.log(schema.usage);
+    return 0;
+  }
+
+  const dir = path.resolve(flags.positional[0] ?? ".");
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    console.error(`'${dir}' is not a directory.`);
+    return 1;
+  }
+
+  const { git, workRoot, workFiles, diffByFile } = collectGitStatusFacts(dir, flags.values.base);
+  const doorsConfigPath = path.join(dir, ".verify", "one-way-doors.yml");
+  let doors: DoorEvaluationResult | null = null;
+  if (git.isGitRepo && workFiles.length > 0 && fs.existsSync(doorsConfigPath)) {
+    try {
+      doors = evaluateOneWayDoors(parseOneWayDoorsConfig(fs.readFileSync(doorsConfigPath, "utf8")), workFiles, diffByFile);
+    } catch {
+      doors = null;
+    }
+  }
+
+  const status = classifyRepoStatus({
+    files: readRepoFileFacts(dir),
+    git,
+    proof: readProofFacts(dir, workRoot, workFiles),
+    doors,
+  });
+
+  if (flags.booleans.has("json")) {
+    console.log(JSON.stringify({ dir, ...status }, null, 2));
+  } else {
+    console.log(`potetobuild status for ${dir}\n\n${renderRepoStatusText(status)}`);
+  }
+  return 0;
+}
+
 function cmdCheckBoundaries(args: string[]): number {
   const schema = SCHEMAS["check-boundaries"]!;
   const flags = parseCommandArgs(args, schema);
@@ -1085,6 +1273,7 @@ Commands:
   check-boundaries [dir] Enforce directional import boundaries from .verify/boundaries.json
   check-repo [dir]       Verify repo structure, feature map, one-way doors, and opt-in skills
   proof-summary          Validate proof.json artifacts and render proof.md
+  status [dir]           Report the repo's workflow stage and the single recommended next step
   install-skills         Symlink opt-in skills to claude, antigravity, cursor, or all
 `);
 }
@@ -1111,6 +1300,8 @@ export function runCli(argv: string[]): number {
         return cmdCheckRepo(rest);
       case "proof-summary":
         return cmdProofSummary(rest);
+      case "status":
+        return cmdStatus(rest);
       case "install-skills":
         return cmdInstallSkills(rest);
       default:

@@ -18,8 +18,12 @@
 
 ## Feature: Runtime Harness and Proof Bundle (`verify:runtime` and `proof-summary`)
 - **Reach:** Run `npm run verify:runtime` followed by `node dist/cli/index.js proof-summary --run-dir .verify/artifacts/latest`
-- **Proof:** Executes 7 red-to-green mutation proofs against a live fixture HTTP app in headless Chromium, tears down spawned processes, and writes non-empty `proof.json`, `proof.md`, and PNG screenshots in `.verify/artifacts/latest/`.
+- **Proof:** Executes 8 red-to-green mutation proofs against a live fixture HTTP app in headless Chromium, tears down spawned processes, and writes non-empty `proof.json`, `proof.md`, and PNG screenshots in `.verify/artifacts/latest/`.
 
 ## Feature: Opt-In T3 Skill Installer (`install-skills`)
 - **Reach:** Run `node dist/cli/index.js install-skills --target all --home <dir>` and `--uninstall`
-- **Proof:** Creates valid symlinks for all 5 skills in `.claude/skills`, `.gemini/config/skills`, and `.cursor/skills` without touching unrelated skills, and cleanly removes only its own symlinks on `--uninstall`.
+- **Proof:** Creates valid symlinks for all 6 skills in `.claude/skills`, `.gemini/config/skills`, and `.cursor/skills` without touching unrelated skills, and cleanly removes only its own symlinks on `--uninstall`.
+
+## Feature: Workflow Stage Report (`status`)
+- **Reach:** Run `node dist/cli/index.js status <dir>` (optionally `--base <ref>` or `--json`)
+- **Proof:** Reports exactly one stage (`empty-repo`, `spec-only`, `needs-bootstrap`, `ready-for-task`, `needs-verify`, `needs-grade`, `ready-for-pr`, `merged-cleanup`) with observed signals, one next step, and stay-or-fresh-thread advice; falls back to `needs-verify` when a changed file is newer than the proof, and warns that `one-way-door-approved` is required when changed files are `HUMAN_REVIEW_REQUIRED`.

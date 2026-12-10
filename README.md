@@ -42,9 +42,9 @@ When set up in a repository, `potetobuild` adds concrete guardrails that run aut
 - **Human-first Visual Proof Bundle (`.verify/runtime.mjs` -> `.verify/artifacts/latest/proof.md`):** Starts your app or tool, exercises real user flows (such as clicking through pages in a real browser or running commands), shuts everything down cleanly, and writes a saved summary (`proof.md`) that opens with a plain-English merge verdict, flagged high-impact areas, inline screenshots, and an optional user-flow diagram.
 - **"Stop and ask me" safety pauses (`.verify/one-way-doors.yml` + GitHub workflow):** Watches for changes that are risky or hard to reverse — authentication, payments/billing, database changes, package lockfiles, or deploy workflows — and blocks merging on GitHub until a human explicitly adds the `one-way-door-approved` label.
 
-### The 5 on-demand agent commands
+### The 6 on-demand agent commands
 
-Instead of forcing heavy background prompts onto every small edit, `potetobuild` provides five opt-in skills (`skills/`). They stay completely out of the way until you ask your agent to run one:
+Instead of forcing heavy background prompts onto every small edit, `potetobuild` provides six opt-in skills (`skills/`). They stay completely out of the way until you ask your agent to run one:
 
 | Command | When you use it | What your agent does for you |
 | --- | --- | --- |
@@ -53,6 +53,9 @@ Instead of forcing heavy background prompts onto every small edit, `potetobuild`
 | `pb-grade` | Before merging an important change | Sends the diff and Proof Bundle to a fresh reviewer model with zero memory of building it, so an agent never grades its own work |
 | `pb-ratchet` | Whenever you catch a bug or mistake | Turns your feedback into a permanent rule or check, proves the new check catches the bug, and sweeps matching shortcuts out of the codebase |
 | `pb-no-comments` | To tidy up after fast iteration | Removes stale narration or excuse comments and fixes any shortcuts those comments were hiding |
+| `pb-guide` | Whenever you are unsure what to do next | Runs `potetobuild status`, explains in plain English where the repo stands, names the one next step, says whether to stay in this thread or open a fresh one, and drafts the prompt for that next thread |
+
+Each of the first five skills ends with a short "What's next" note pointing at the following step, so you are never left guessing after a command finishes.
 
 ---
 
@@ -62,7 +65,7 @@ If you prefer not to write boundary rules or test harnesses by hand, install the
 
 ### One-time machine setup
 
-Clone and build `potetobuild`, then install its 5 opt-in skills across Claude, Antigravity, and Cursor:
+Clone and build `potetobuild`, then install its 6 opt-in skills across Claude, Antigravity, and Cursor:
 
 ```bash
 git clone https://github.com/0xTropics/potetobuild.git
@@ -119,11 +122,11 @@ Your agent will inspect the existing codebase and handle setup cleanly without b
 
 ### Day-to-day feature loop (greenfield and brownfield)
 
-Once bootstrapped, use the same lean loop for every feature or bug fix (one fresh thread + branch per task):
+Once bootstrapped, use the same lean loop for every feature or bug fix (one fresh thread + branch per task). If you lose track of where you are, run `pb-guide` (or `npx potetobuild status`) and it tells you which of these steps is next:
 
 1. **Build normally** on a new branch off your default branch (updating `.verify/feature-map.md` and `.verify/runtime.mjs` whenever user flows change).
 2. **Run `pb-verify`** when finished, then inspect `.verify/artifacts/latest/proof.md` (verdict banner, flagged doors, inline screenshots, and user-flow diagram).
-3. **Run `pb-grade`** for an independent cross-model review with zero builder memory; fix any real findings.
+3. **Run `pb-grade`** for an independent cross-model review with zero builder memory; fix any real findings. The verdict is recorded in `.verify/artifacts/latest/grade.json` so `potetobuild status` knows the change was reviewed.
 4. **Run `pb-ratchet` (and `pb-no-comments`)** whenever you or a reviewer catch a repeatable bug or leftover workaround so it becomes a permanent check.
 5. **Open the PR on GitHub:** routine reversible changes pass CI automatically; high-impact changes pause until you add `one-way-door-approved`.
 
@@ -150,11 +153,11 @@ To be clear about current boundaries and scope:
 - **What `potetobuild` delivers today (the inner-loop trust foundation):**
   - Enforced module boundaries, raw-timer/hook footgun rules, excuse-comment elimination, optional `knip` dead-code detection (`verify:static`), a `<= 120`-line `AGENTS.md` cap, user-perspective Feature Maps, human-first Visual Proof Bundles (plain-English merge verdict, flagged door reasons, inline screenshots, and optional user-flow diagrams), and the `pb-ratchet` loop — directly implementing Layers 1–4 of poteto's talk.
   - Added guardrails for solo or less-technical owners: one-way-door PR checks (with `one-way-door-approved` gating in GitHub Actions) and fresh cross-model grading (`pb-grade`).
-- **What is not built in `v0.2.x`:**
+- **What is not built in `v0.3.x`:**
   - **Formal verification & UI fuzzing:** poteto's talk mentions experimenting with TLA+, Lean, and Bombadil UI property fuzzing; `potetobuild` focuses on deterministic lint, dead-code, boundary, test, and scripted runtime checks.
   - **Autonomous merge factory & CI runtime uploads:** poteto explicitly notes that auto-fuzzing every release, auto-opening fix PRs, and auto-merging only come *after* the inner loop stops generating slop. `potetobuild` stops at verification and PR gating; its starter CI workflow runs one-way-door classification and `verify:static` (not `verify:runtime` or screenshot uploads).
   - **Dedicated interactive `state-chart` skill & skill eval harness:** `proof.md` can render a Mermaid `flowDiagram`, while a standalone `state-chart` skill and automated skill-eval harness are not included yet.
-  - **Stack & harness assumptions:** built around TypeScript/JavaScript + npm + ESLint 9 flat config. All CLI checks and four skills (`pb-bootstrap`, `pb-verify`, `pb-ratchet`, `pb-no-comments`) work across any harness, while `pb-grade` currently dispatches T3 Code's `delegate_task` tool.
+  - **Stack & harness assumptions:** built around TypeScript/JavaScript + npm + ESLint 9 flat config. All CLI checks and five skills (`pb-bootstrap`, `pb-verify`, `pb-ratchet`, `pb-no-comments`, `pb-guide`) work across any harness, while `pb-grade` currently dispatches T3 Code's `delegate_task` tool.
 
 ---
 
@@ -228,7 +231,27 @@ To be clear about current boundaries and scope:
 
 #### 6. Dead-Code Integration (`knip`) & Skill Installer (`src/cli/index.ts`, `src/core/skills.ts`)
 - **`knip` detection in `potetobuild init`**: when `knip` is listed in `dependencies`/`devDependencies` and neither `check:deadcode` nor `knip` exists in `scripts`, `init` adds `"check:deadcode": "knip"` and wires it into `verify:static` (or reuses an existing `knip` / `check:deadcode` script). Otherwise it leaves `verify:static` unbroken and emits an optional `knip` install note. `potetobuild` itself enables `knip` via `knip.json` and `npm run check:deadcode`.
+- **Next.js `typecheck` hygiene in `potetobuild init`**: on the `nextjs` stack, a missing or plain `tsc --noEmit` `typecheck` (or `type-check`) script becomes `next typegen && tsc --noEmit`, so a fresh CI checkout regenerates the gitignored `next-env.d.ts` before `tsc` runs and static asset imports (`@assets/...`) still typecheck. Any other custom script is left untouched and `init` prints a note suggesting the `next typegen &&` prefix; `next typegen` needs Next.js 15.5+, so repos pinned to `next` below 15 only get a note.
 - **`installSkills`**: validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`.
+
+#### 7. Workflow Stage Report (`potetobuild status`, `src/core/status.ts`)
+- `potetobuild status [dir] [--base <ref>] [--json]` reads git and file state (no network, no writes) and reports exactly one stage, the signals it observed, one next step, and whether to stay in the current thread or open a fresh one:
+
+| Stage | Meaning |
+| --- | --- |
+| `empty-repo` | No spec, no `package.json`, no `.verify/` |
+| `spec-only` | `docs/PRD.md` or `docs/spec.md` exists, no `package.json` |
+| `needs-bootstrap` | Project files exist, no `.verify/` |
+| `ready-for-task` | Bootstrapped, clean, nothing ahead of the base branch |
+| `needs-verify` | Uncommitted files or commits ahead of base, and the latest Proof Bundle is missing, invalid, failing, or older than a changed file |
+| `needs-grade` | The latest Proof Bundle passes and is newer than every changed file, but no `PASS` grade is recorded |
+| `ready-for-pr` | Passing fresh proof plus `{"verdict": "PASS"}` in `.verify/artifacts/latest/grade.json` |
+| `merged-cleanup` | A clean non-default branch whose commits are all in the base branch (which has moved on), or whose upstream branch is gone |
+
+- **Split of responsibilities**: `src/cli/index.ts` gathers git facts (branch, default branch, base ref, ahead/behind counts, uncommitted files, linked worktree, deleted upstream); `src/core/status.ts` reads file and proof facts (`readRepoFileFacts`, `readProofFacts`) and classifies them (`classifyRepoStatus`, `renderRepoStatusText`).
+- **Proof freshness** compares the `timestamp` in `.verify/artifacts/latest/proof.json` with the modification time of every changed file (committed against the base ref, plus uncommitted). Committing verified work does not make the proof stale; editing a file afterwards does. A deleted file is dated by its nearest existing parent directory, so a deletion after the proof also makes it stale. Switching branches rewrites files and can make a proof stale too; re-run `pb-verify` when that happens.
+- **Grade record**: `pb-grade` writes `grade.json` next to the proof it reviewed. A new `verify:runtime` run creates a new run directory, so an old grade never carries over to new proof.
+- **One-way doors**: changed files are evaluated against `.verify/one-way-doors.yml`; on `HUMAN_REVIEW_REQUIRED`, the report adds a warning that the PR needs the `one-way-door-approved` label. `status` always exits `0` unless it hits an error (exit `1`).
 
 ---
 
@@ -240,6 +263,7 @@ potetobuild check-doors [--base <ref>] [--files <csv>] [--config <path>] [--cwd 
 potetobuild check-boundaries [dir] [--config <path>] [--strict-unused] [--json]
 potetobuild check-repo [dir] [--json]
 potetobuild proof-summary --run-dir <dir> [--json]
+potetobuild status [dir] [--base <ref>] [--json]
 potetobuild install-skills [--target claude|antigravity|cursor|all] [--home <dir>] [--dry-run] [--uninstall] [--json]
 ```
 
@@ -255,4 +279,4 @@ Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED
 npm run verify
 ```
 
-This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries` with `--strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app and executes 7 red-to-green mutation proofs (including headless Chromium checks) and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md` (`.verify/artifacts/` is gitignored).
+This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries` with `--strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app and executes 8 red-to-green mutation proofs (including headless Chromium checks) and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md` (`.verify/artifacts/` is gitignored).

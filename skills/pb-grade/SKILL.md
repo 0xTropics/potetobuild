@@ -25,3 +25,8 @@ The builder never grades its own work. Agents skew positive when judging code an
 3. **Resolve findings cleanly:**
    - Wait for the completion notification (do not poll `task_status`).
    - If `CHANGES_REQUIRED`, fix real findings at root cause, re-run `pb-verify`, and dispatch a brand-new `delegate_task` (never reuse/message the old reviewer thread) if substantial changes were made.
+
+## What's next
+- Record the reviewer's verdict beside the proof so `potetobuild status` sees it: write `.verify/artifacts/latest/grade.json` as `{"verdict": "PASS", "grader": "<provider/model>"}` (or `"CHANGES_REQUIRED"`).
+- `PASS`: ask the owner before pushing and opening the PR; a `HUMAN_REVIEW_REQUIRED` change also needs the `one-way-door-approved` label.
+- `CHANGES_REQUIRED`: fix the findings, re-run `pb-verify`, then grade again with a new reviewer.

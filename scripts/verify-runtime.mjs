@@ -532,7 +532,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
     );
     assert.equal(installRes.status, 0, `install-skills failed: ${installRes.stderr}`);
 
-    const skillNames = ["pb-bootstrap", "pb-verify", "pb-grade", "pb-ratchet", "pb-no-comments"];
+    const skillNames = ["pb-bootstrap", "pb-verify", "pb-grade", "pb-ratchet", "pb-no-comments", "pb-guide"];
     for (const targetBase of [
       path.join(tmpHome, ".claude", "skills"),
       path.join(tmpHome, ".gemini", "config", "skills"),
@@ -696,6 +696,115 @@ document.getElementById("clear-discount").addEventListener("click", () => {
         "check-repo, check-boundaries --strict-unused, and starter check-doors (with .verify/artifacts/ + Tailwind truncate table) all exited 0",
     });
 
+    const statusRepo = path.join(tmpWorkspace, "status-git-app");
+    fs.mkdirSync(statusRepo, { recursive: true });
+    const statusGit = (...gitArgs) => execFileSync("git", gitArgs, { cwd: statusRepo, stdio: "ignore" });
+    const readStatus = () => {
+      const res = runCliSubprocess(["status", statusRepo, "--json"], REPO_ROOT);
+      assert.equal(res.status, 0, `status --json failed: ${res.stderr}`);
+      return JSON.parse(res.stdout);
+    };
+
+    assert.equal(readStatus().stage, "empty-repo", "status must report empty-repo for an empty non-git directory");
+    statusGit("init", "-b", "main");
+    statusGit("config", "user.name", "Test");
+    statusGit("config", "user.email", "test@example.com");
+    fs.mkdirSync(path.join(statusRepo, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(statusRepo, "docs", "PRD.md"), "# Ridgeline Checkout PRD\n", "utf8");
+    assert.equal(readStatus().stage, "spec-only", "status must report spec-only once docs/PRD.md exists");
+
+    fs.writeFileSync(path.join(statusRepo, "next.config.ts"), "export default {};\n", "utf8");
+    fs.writeFileSync(path.join(statusRepo, "tsconfig.json"), JSON.stringify({ compilerOptions: {} }), "utf8");
+    fs.writeFileSync(
+      path.join(statusRepo, "package.json"),
+      JSON.stringify({
+        name: "status-app",
+        dependencies: { next: "16.0.1" },
+        devDependencies: { potetobuild: "0.3.0" },
+        scripts: { typecheck: "tsc --noEmit" },
+      }),
+      "utf8"
+    );
+    assert.equal(readStatus().stage, "needs-bootstrap", "status must report needs-bootstrap before .verify/ exists");
+
+    const initStatusRepo = runCliSubprocess(["init", statusRepo], REPO_ROOT);
+    assert.equal(initStatusRepo.status, 0, `init status repo failed: ${initStatusRepo.stderr}`);
+    const statusPkg = JSON.parse(fs.readFileSync(path.join(statusRepo, "package.json"), "utf8"));
+    assert.equal(
+      statusPkg.scripts.typecheck,
+      "next typegen && tsc --noEmit",
+      "init must wire next typegen into a plain Next.js typecheck script"
+    );
+    statusGit("add", "-A");
+    statusGit("commit", "-m", "bootstrap");
+    assert.equal(readStatus().stage, "ready-for-task", "status must report ready-for-task on a clean bootstrapped main");
+
+    statusGit("checkout", "-b", "feat/discount-banner");
+    const bannerPath = path.join(statusRepo, "src", "components", "Banner.tsx");
+    fs.mkdirSync(path.dirname(bannerPath), { recursive: true });
+    fs.writeFileSync(bannerPath, "export function Banner() { return <p>SAVE20</p>; }\n", "utf8");
+    fs.mkdirSync(path.join(statusRepo, "supabase", "migrations"), { recursive: true });
+    fs.writeFileSync(
+      path.join(statusRepo, "supabase", "migrations", "002_banner.sql"),
+      "CREATE TABLE banners (id int);\n",
+      "utf8"
+    );
+    const unverifiedStatus = readStatus();
+    assert.equal(unverifiedStatus.stage, "needs-verify", "status must fail red (needs-verify) without a Proof Bundle");
+    assert.equal(unverifiedStatus.facts.proof.state, "missing");
+    assert.match(unverifiedStatus.doorWarning, /HUMAN_REVIEW_REQUIRED/);
+
+    const statusProofRun = createProofRun(path.join(statusRepo, ".verify", "artifacts"), "status-app");
+    statusProofRun.addCheck({ id: "banner", name: "Banner renders SAVE20", kind: "runtime", status: "PASS" });
+    statusProofRun.finalize({ doorsStatus: "HUMAN_REVIEW_REQUIRED" });
+    assert.equal(readStatus().stage, "needs-grade", "status must advance to needs-grade once a fresh proof passes");
+
+    const bannerStat = fs.statSync(bannerPath);
+    const editedLater = new Date(Date.now() + 60_000);
+    fs.utimesSync(bannerPath, editedLater, editedLater);
+    const staleStatus = readStatus();
+    assert.equal(staleStatus.stage, "needs-verify", "status must fall back to needs-verify when a file changes after the proof");
+    assert.equal(staleStatus.facts.proof.staleFile, "src/components/Banner.tsx");
+    fs.utimesSync(bannerPath, bannerStat.atime, bannerStat.mtime);
+
+    fs.writeFileSync(
+      path.join(statusProofRun.runDir, "grade.json"),
+      JSON.stringify({ verdict: "PASS", grader: "fixture/reviewer" }),
+      "utf8"
+    );
+    const readyStatus = readStatus();
+    assert.equal(readyStatus.stage, "ready-for-pr", "status must report ready-for-pr once a PASS grade is recorded");
+    assert.match(readyStatus.doorWarning, /one-way-door-approved/);
+    const readyText = runCliSubprocess(["status", statusRepo], REPO_ROOT);
+    assert.equal(readyText.status, 0, `status text output failed: ${readyText.stderr}`);
+    assert.match(readyText.stdout, /^Stage: ready-for-pr$/m);
+    assert.match(readyText.stdout, /^Warning: HUMAN_REVIEW_REQUIRED/m);
+    proofRun.saveArtifact(
+      "status-ready-for-pr.txt",
+      readyText.stdout.replaceAll(statusRepo, "<fixture>"),
+      "potetobuild status output (ready-for-pr with one-way-door warning)",
+      "log"
+    );
+
+    statusGit("add", "-A");
+    statusGit("commit", "-m", "banner");
+    statusGit("checkout", "main");
+    statusGit("merge", "--no-ff", "feat/discount-banner", "-m", "Merge feat/discount-banner");
+    statusGit("checkout", "feat/discount-banner");
+    assert.equal(readStatus().stage, "merged-cleanup", "status must report merged-cleanup once main contains the branch");
+
+    proofRun.addCheck({
+      id: "proof-8-status-stages",
+      name: "Deterministic status stages and Next.js typecheck scaffolding",
+      kind: "mutation",
+      status: "PASS",
+      command: "potetobuild status <fixture> --json",
+      redObserved:
+        "status reported needs-verify (proof missing, HUMAN_REVIEW_REQUIRED warning) on a feature branch, and again after a file changed post-proof",
+      greenObserved:
+        "status walked empty-repo -> spec-only -> needs-bootstrap -> ready-for-task -> needs-grade -> ready-for-pr -> merged-cleanup; init set typecheck to next typegen && tsc --noEmit",
+    });
+
     const { doorsStatus: repoDoorsStatus, doorsReasons: repoDoorsReasons } = getRepoDoorInfo();
     const finalized = proofRun.finalize({
       doorsStatus: repoDoorsStatus,
@@ -706,7 +815,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
         '  Code --> Total["Total updates $54.98 -> $44.98"]',
         '  Total --> Clear["Click Clear -> $54.98"]',
       ].join("\n"),
-      summary: "All 7 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
+      summary: "All 8 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
     });
 
     const summaryOut = execFileSync(

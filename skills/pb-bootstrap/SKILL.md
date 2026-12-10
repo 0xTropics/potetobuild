@@ -19,6 +19,7 @@ Set up Layers 1-3 of the trust pyramid in the target repository before trusting 
    - Keep `AGENTS.md` lean (`<= 120` lines) with exact commands, boundaries, and pointers; create `CLAUDE.md` with `@AGENTS.md`.
    - Wire `potetobuild/eslint` (`no-cross-boundary-imports`, `no-footguns`, `no-excuse-comments`) into `eslint.config.*`; allowlist justified pre-existing product/UI timers in `allowTimersInFiles` while keeping `banTimers: true` on new files.
    - When `knip` is appropriate for the repo, configure `knip.json` + `"check:deadcode": "knip"` so unused files and exports fail in `verify:static`.
+   - On Next.js, make the `typecheck` script `next typegen && tsc --noEmit` (prefix a custom script with `next typegen &&` instead of replacing it) so fresh CI checkouts regenerate the gitignored `next-env.d.ts` and static asset imports still typecheck.
 
 3. **Author concrete verification:**
    - Replace `<fill ...>` placeholders in `.verify/feature-map.md` with real features (`**Reach:**` and `**Proof:**`) so `check-repo` passes.
@@ -28,3 +29,7 @@ Set up Layers 1-3 of the trust pyramid in the target repository before trusting 
 4. **Execute end-to-end before finishing:**
    - Run `npm run verify:static` and `npm run verify:runtime`.
    - Run `potetobuild proof-summary --run-dir .verify/artifacts/latest` and confirm `proof.md` and every referenced artifact exist and are non-empty.
+
+## What's next
+- Commit the setup on its branch and open the bootstrap PR (ask before pushing). It is flagged `HUMAN_REVIEW_REQUIRED`, so the owner adds `one-way-door-approved` after reviewing.
+- After it merges, start each task in a fresh thread and branch. Run `pb-guide` (or `potetobuild status`) any time to see the next step.

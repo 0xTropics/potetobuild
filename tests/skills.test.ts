@@ -2,7 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../src/cli/index.js";
 import { installSkills, validateSkillMarkdown } from "../src/core/skills.js";
+
+const REPO_SKILLS_DIR = path.resolve(import.meta.dirname, "../skills");
+const ALL_SKILLS = ["pb-bootstrap", "pb-grade", "pb-guide", "pb-no-comments", "pb-ratchet", "pb-verify"];
 
 const tempDirs: string[] = [];
 
@@ -118,5 +122,40 @@ Body
         target: "claude",
       })
     ).toThrow(/non-symlink|exists/i);
+  });
+
+  it("ships a valid opt-in pb-guide skill that drives potetobuild status and asks before git mutations", () => {
+    const skillPath = path.join(REPO_SKILLS_DIR, "pb-guide", "SKILL.md");
+    const content = fs.readFileSync(skillPath, "utf8");
+    expect(validateSkillMarkdown("skills/pb-guide/SKILL.md", content)).toEqual([]);
+    expect(content).toMatch(/^name: pb-guide$/m);
+    expect(content).toContain("potetobuild status --json");
+    expect(content).toContain("docs/PRD.md");
+    expect(content).toMatch(/fresh thread/i);
+    expect(content).toMatch(/ask before/i);
+  });
+
+  it("installs all 6 skills and every skill passes validation with a short What's next footer", () => {
+    const homeDir = makeTempDir("pb-home-");
+    const installed = installSkills({ sourceSkillsDir: REPO_SKILLS_DIR, homeDir, target: "all" });
+    expect(installed.skills).toEqual(ALL_SKILLS);
+    expect(installed.actions.filter((a) => a.status === "linked")).toHaveLength(18);
+    for (const skill of ALL_SKILLS) {
+      expect(fs.lstatSync(path.join(homeDir, ".claude", "skills", skill)).isSymbolicLink()).toBe(true);
+    }
+
+    for (const skill of ALL_SKILLS.filter((name) => name !== "pb-guide")) {
+      const content = fs.readFileSync(path.join(REPO_SKILLS_DIR, skill, "SKILL.md"), "utf8");
+      expect(validateSkillMarkdown(`skills/${skill}/SKILL.md`, content), skill).toEqual([]);
+      const footer = content.split(/^## What's next$/m)[1];
+      expect(footer, `${skill} is missing a "## What's next" footer`).toBeDefined();
+      const footerLines = (footer ?? "").split("\n").filter((line) => line.trim().length > 0);
+      expect(footerLines.length, skill).toBeGreaterThanOrEqual(2);
+      expect(footerLines.length, skill).toBeLessThanOrEqual(4);
+    }
+
+    const cliHome = makeTempDir("pb-home-cli-");
+    expect(runCli(["install-skills", "--target", "claude", "--home", cliHome])).toBe(0);
+    expect(fs.readdirSync(path.join(cliHome, ".claude", "skills")).sort()).toEqual(ALL_SKILLS);
   });
 });
