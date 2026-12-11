@@ -715,6 +715,20 @@ describe("potetobuild CLI", () => {
     expect(oldNext.scripts.typecheck).toBe("tsc --noEmit");
     expect(oldNext.notes.some((n) => n.includes("next typegen") && n.includes("15.5"))).toBe(true);
 
+    for (const spec of ["15.2.3", "~15.4.0", ">=14 <15"]) {
+      const belowTypegen = initNext({ dependencies: { next: spec }, scripts: { typecheck: "tsc --noEmit" } });
+      expect(belowTypegen.scripts.typecheck, spec).toBe("tsc --noEmit");
+      expect(belowTypegen.notes.some((n) => n.includes("next typegen") && n.includes("15.5")), spec).toBe(true);
+    }
+
+    const openRange = initNext({ dependencies: { next: "^15" }, scripts: { typecheck: "tsc --noEmit" } });
+    expect(openRange.scripts.typecheck).toBe(NEXT_TYPECHECK);
+
+    const oldNextNoScript = initNext({ dependencies: { next: "15.2.3" }, scripts: { build: "next build" } });
+    expect(oldNextNoScript.scripts.typecheck).toBeUndefined();
+    expect(oldNextNoScript.notes.some((n) => n.includes("left as is"))).toBe(false);
+    expect(oldNextNoScript.notes.some((n) => n.includes("Found tsconfig.json without a 'typecheck'"))).toBe(true);
+
     const javascriptOnly = initNext({ scripts: { build: "next build" } }, { tsconfig: false });
     expect(javascriptOnly.scripts.typecheck).toBeUndefined();
 

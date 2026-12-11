@@ -135,6 +135,15 @@ Body
     expect(content).toMatch(/ask before/i);
   });
 
+  it("pb-grade dispatches the reviewer at medium reasoning effort unless the user asks for high", () => {
+    const content = fs.readFileSync(path.join(REPO_SKILLS_DIR, "pb-grade", "SKILL.md"), "utf8");
+    expect(validateSkillMarkdown("skills/pb-grade/SKILL.md", content)).toEqual([]);
+    expect(content).toContain("target.options");
+    expect(content).toContain('thought_level: "medium"');
+    expect(content).toContain('effort: "medium"');
+    expect(content).toMatch(/unless the user explicitly asks for `high`/);
+  });
+
   it("installs all 6 skills and every skill passes validation with a short What's next footer", () => {
     const homeDir = makeTempDir("pb-home-");
     const installed = installSkills({ sourceSkillsDir: REPO_SKILLS_DIR, homeDir, target: "all" });

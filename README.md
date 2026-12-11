@@ -231,27 +231,29 @@ To be clear about current boundaries and scope:
 
 #### 6. Dead-Code Integration (`knip`) & Skill Installer (`src/cli/index.ts`, `src/core/skills.ts`)
 - **`knip` detection in `potetobuild init`**: when `knip` is listed in `dependencies`/`devDependencies` and neither `check:deadcode` nor `knip` exists in `scripts`, `init` adds `"check:deadcode": "knip"` and wires it into `verify:static` (or reuses an existing `knip` / `check:deadcode` script). Otherwise it leaves `verify:static` unbroken and emits an optional `knip` install note. `potetobuild` itself enables `knip` via `knip.json` and `npm run check:deadcode`.
-- **Next.js `typecheck` hygiene in `potetobuild init`**: on the `nextjs` stack, a missing or plain `tsc --noEmit` `typecheck` (or `type-check`) script becomes `next typegen && tsc --noEmit`, so a fresh CI checkout regenerates the gitignored `next-env.d.ts` before `tsc` runs and static asset imports (`@assets/...`) still typecheck. Any other custom script is left untouched and `init` prints a note suggesting the `next typegen &&` prefix; `next typegen` needs Next.js 15.5+, so repos pinned to `next` below 15 only get a note.
+- **Next.js `typecheck` hygiene in `potetobuild init`**: on the `nextjs` stack, a missing or plain `tsc --noEmit` `typecheck` (or `type-check`) script becomes `next typegen && tsc --noEmit`, so a fresh CI checkout regenerates the gitignored `next-env.d.ts` before `tsc` runs and static asset imports (`@assets/...`) still typecheck. Any other custom script is left untouched and `init` prints a note suggesting the `next typegen &&` prefix; `next typegen` needs Next.js 15.5+, so repos whose `next` range starts below 15.5 (for example `15.2.3` or `>=14 <15`) keep their script and only get a note.
 - **`installSkills`**: validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`.
 
 #### 7. Workflow Stage Report (`potetobuild status`, `src/core/status.ts`)
-- `potetobuild status [dir] [--base <ref>] [--json]` reads git and file state (no network, no writes) and reports exactly one stage, the signals it observed, one next step, and whether to stay in the current thread or open a fresh one:
+- `potetobuild status [dir] [--base <ref>] [--json]` reads git and file state (no network, no writes) for the repository that contains `dir` (so it also works from a subdirectory) and reports exactly one stage, the signals it observed, one next step, and whether to stay in the current thread or open a fresh one:
 
 | Stage | Meaning |
 | --- | --- |
 | `empty-repo` | No spec, no `package.json`, no `.verify/` |
 | `spec-only` | `docs/PRD.md` or `docs/spec.md` exists, no `package.json` |
-| `needs-bootstrap` | Project files exist, no `.verify/` |
+| `needs-bootstrap` | Project files exist, no `.verify/` config (leftover `.verify/artifacts/` alone does not count) |
 | `ready-for-task` | Bootstrapped, clean, nothing ahead of the base branch |
-| `needs-verify` | Uncommitted files or commits ahead of base, and the latest Proof Bundle is missing, invalid, failing, or older than a changed file |
-| `needs-grade` | The latest Proof Bundle passes and is newer than every changed file, but no `PASS` grade is recorded |
+| `needs-verify` | Uncommitted files or commits ahead of base, and the latest Proof Bundle is missing, invalid, failing, or older than a tracked or changed file |
+| `needs-grade` | The latest Proof Bundle passes and no tracked or changed file was modified after it, but no `PASS` grade written after that proof is recorded |
 | `ready-for-pr` | Passing fresh proof plus `{"verdict": "PASS"}` in `.verify/artifacts/latest/grade.json` |
-| `merged-cleanup` | A clean non-default branch whose commits are all in the base branch (which has moved on), or whose upstream branch is gone |
+| `merged-cleanup` | A clean non-default branch whose work is provably in the base branch (see below) |
 
-- **Split of responsibilities**: `src/cli/index.ts` gathers git facts (branch, default branch, base ref, ahead/behind counts, uncommitted files, linked worktree, deleted upstream); `src/core/status.ts` reads file and proof facts (`readRepoFileFacts`, `readProofFacts`) and classifies them (`classifyRepoStatus`, `renderRepoStatusText`).
-- **Proof freshness** compares the `timestamp` in `.verify/artifacts/latest/proof.json` with the modification time of every changed file (committed against the base ref, plus uncommitted). Committing verified work does not make the proof stale; editing a file afterwards does. A deleted file is dated by its nearest existing parent directory, so a deletion after the proof also makes it stale. Switching branches rewrites files and can make a proof stale too; re-run `pb-verify` when that happens.
-- **Grade record**: `pb-grade` writes `grade.json` next to the proof it reviewed. A new `verify:runtime` run creates a new run directory, so an old grade never carries over to new proof.
-- **One-way doors**: changed files are evaluated against `.verify/one-way-doors.yml`; on `HUMAN_REVIEW_REQUIRED`, the report adds a warning that the PR needs the `one-way-door-approved` label. `status` always exits `0` unless it hits an error (exit `1`).
+- **Split of responsibilities**: `src/cli/index.ts` gathers git facts (branch, default branch, base ref, ahead/behind counts, uncommitted files, linked worktree, deleted upstream, whether the branch's changes are already in the base); `src/core/status.ts` reads file and proof facts (`readRepoFileFacts`, `readProofFacts`) and classifies them (`classifyRepoStatus`, `renderRepoStatusText`).
+- **Proof freshness** compares the `timestamp` in `.verify/artifacts/latest/proof.json` with the modification time of every tracked file and every changed file (committed against the base ref, plus uncommitted). Committing verified work does not make the proof stale; editing a file afterwards does, including a later commit that reverts a file to its base content. A deleted file is dated by its nearest existing parent directory, so a deletion after the proof also makes it stale. Switching branches, pulling, or merging rewrites files and makes a proof stale too; re-run `pb-verify` when that happens.
+- **Grade record**: `pb-grade` writes `grade.json` next to the proof it reviewed. A grade only counts when the file was written after the proof's `timestamp`, so a grade for an older proof never carries over to a new one, even when a run directory is reused.
+- **Merged cleanup** is only reported when deleting the branch would lose nothing: the branch has no commits of its own and either its upstream branch is gone or the base reached it through a merge commit, or it has commits and every file they changed is identical in the base (a squash or rebase merge). A branch with a deleted upstream whose commits are not in the base (a closed, unmerged PR) stays in the normal flow with a "do not delete" signal, and a new branch cut from a stale base is `ready-for-task`.
+- **One-way doors**: changed files are evaluated against `.verify/one-way-doors.yml`; on `HUMAN_REVIEW_REQUIRED`, the report adds a warning that the PR needs the `one-way-door-approved` label. If that config is missing or cannot be parsed, the report warns that one-way doors were not checked instead of staying silent. `status` always exits `0` unless it hits an error (exit `1`).
+- **Default branch**: detected from `origin/HEAD`, then `main`/`master`. For a repository whose default branch has another name, run `git remote set-head origin -a` once so `status` can find it.
 
 ---
 

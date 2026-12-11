@@ -14,7 +14,16 @@ interface StatusJson {
   thread: { action: "stay" | "fresh"; detail: string };
   doorWarning: string | null;
   facts: {
-    git: { isGitRepo: boolean; hasCommits: boolean; branch: string | null; baseRef: string | null };
+    git: {
+      isGitRepo: boolean;
+      hasCommits: boolean;
+      branch: string | null;
+      baseRef: string | null;
+      upstreamGone: boolean;
+      commitsAhead: number;
+      commitsBehind: number;
+      workInBase: boolean;
+    };
     proof: { state: string; grade: string | null; staleFile?: string };
     doors: { classification: string } | null;
   };
@@ -61,7 +70,6 @@ function statusJson(dir: string, extra: string[] = []): StatusJson {
 function writeProof(repo: string, overallStatus: "PASS" | "FAIL", timestamp: Date): string {
   const latestDir = path.join(repo, ".verify", "artifacts", "latest");
   fs.mkdirSync(latestDir, { recursive: true });
-  fs.rmSync(path.join(latestDir, "grade.json"), { force: true });
   fs.writeFileSync(
     path.join(latestDir, "proof.json"),
     JSON.stringify({
@@ -76,6 +84,33 @@ function writeProof(repo: string, overallStatus: "PASS" | "FAIL", timestamp: Dat
   );
   fs.writeFileSync(path.join(latestDir, "proof.md"), `# Verification Proof Bundle (${overallStatus})\n`);
   return latestDir;
+}
+
+function setWorkTimes(repo: string, when: Date): void {
+  const visit = (target: string): void => {
+    for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
+      if (entry.name === ".git" || entry.name === "artifacts") continue;
+      const full = path.join(target, entry.name);
+      if (entry.isDirectory()) visit(full);
+      fs.utimesSync(full, when, when);
+    }
+  };
+  visit(repo);
+}
+
+function initBootstrappedRepo(prefix: string): string {
+  const repo = makeTempDir(prefix);
+  git(repo, "init", "-b", "main");
+  git(repo, "config", "user.name", "Test");
+  git(repo, "config", "user.email", "test@example.com");
+  fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "demo", scripts: {} }));
+  expect(runCliCaptured(["init", repo, "--stack", "node"]).code).toBe(0);
+  fs.mkdirSync(path.join(repo, "src"));
+  fs.writeFileSync(path.join(repo, "src", "config.ts"), "export const ENABLE_DISCOUNT = false;\n");
+  fs.writeFileSync(path.join(repo, "src", "checkout.ts"), "export const total = 1;\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-m", "bootstrap");
+  return repo;
 }
 
 describe("potetobuild status", () => {
@@ -126,7 +161,10 @@ describe("potetobuild status", () => {
     expect(missingProof.facts.doors?.classification).toBe("TWO_WAY_DOOR");
     expect(missingProof.thread.action).toBe("stay");
 
-    const proofTime = new Date(Date.now() + 60_000);
+    const started = Date.now();
+    const workTime = new Date(started - 300_000);
+    const proofTime = new Date(started - 200_000);
+    setWorkTimes(repo, workTime);
     writeProof(repo, "FAIL", proofTime);
     expect(statusJson(repo).facts.proof.state).toBe("failing");
     expect(statusJson(repo).stage).toBe("needs-verify");
@@ -141,14 +179,16 @@ describe("potetobuild status", () => {
     const stale = statusJson(repo);
     expect(stale.stage).toBe("needs-verify");
     expect(stale.facts.proof).toMatchObject({ state: "stale", staleFile: "src/pricing.ts" });
-    const beforeProof = new Date(proofTime.getTime() - 120_000);
-    fs.utimesSync(pricingPath, beforeProof, beforeProof);
+    fs.utimesSync(pricingPath, workTime, workTime);
 
     git(repo, "add", "-A");
     git(repo, "commit", "-m", "discount");
     expect(statusJson(repo).stage).toBe("needs-grade");
 
-    fs.writeFileSync(path.join(latestDir, "grade.json"), JSON.stringify({ verdict: "PASS", grader: "other/model" }));
+    const gradePath = path.join(latestDir, "grade.json");
+    fs.writeFileSync(gradePath, JSON.stringify({ verdict: "PASS", grader: "other/model" }));
+    const firstGradeTime = new Date(started - 190_000);
+    fs.utimesSync(gradePath, firstGradeTime, firstGradeTime);
     const readyForPr = statusJson(repo);
     expect(readyForPr.stage).toBe("ready-for-pr");
     expect(readyForPr.doorWarning).toBeNull();
@@ -156,6 +196,21 @@ describe("potetobuild status", () => {
 
     fs.mkdirSync(path.join(repo, "supabase", "migrations"), { recursive: true });
     fs.writeFileSync(path.join(repo, "supabase", "migrations", "001_init.sql"), "CREATE TABLE t(id int);\n");
+    const unverifiedMigration = statusJson(repo);
+    expect(unverifiedMigration.stage).toBe("needs-verify");
+    expect(unverifiedMigration.facts.proof).toMatchObject({
+      state: "stale",
+      staleFile: "supabase/migrations/001_init.sql",
+    });
+    expect(unverifiedMigration.doorWarning).toContain("one-way-door-approved");
+
+    setWorkTimes(repo, new Date(started - 150_000));
+    writeProof(repo, "PASS", new Date(started - 100_000));
+    const regrade = statusJson(repo);
+    expect(regrade.stage).toBe("needs-grade");
+    expect(regrade.facts.proof.grade).toBeNull();
+
+    fs.writeFileSync(gradePath, JSON.stringify({ verdict: "PASS", grader: "other/model" }));
     const doorFlagged = statusJson(repo);
     expect(doorFlagged.stage).toBe("ready-for-pr");
     expect(doorFlagged.facts.doors?.classification).toBe("HUMAN_REVIEW_REQUIRED");
@@ -231,5 +286,130 @@ describe("potetobuild status", () => {
     const merged = statusJson(worktree);
     expect(merged.stage).toBe("merged-cleanup");
     expect(merged.nextStep).toMatch(/worktree/i);
+  });
+
+  it("does not recommend cleanup for a closed-unmerged branch or an unstarted branch, but does after a squash merge", () => {
+    const repo = initBootstrappedRepo("pb-status-remote-");
+    const origin = path.join(makeTempDir("pb-status-origin-"), "origin.git");
+    git(repo, "init", "--bare", origin);
+    git(repo, "remote", "add", "origin", origin);
+    git(repo, "push", "-u", "origin", "main");
+
+    git(repo, "checkout", "-b", "feat/closed");
+    fs.writeFileSync(path.join(repo, "src", "unmerged.ts"), "export const unmerged = true;\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "unmerged work");
+    git(repo, "push", "-u", "origin", "feat/closed");
+    git(repo, "push", "origin", "--delete", "feat/closed");
+
+    const closed = statusJson(repo);
+    expect(closed.facts.git).toMatchObject({ upstreamGone: true, commitsAhead: 1, workInBase: false });
+    expect(closed.stage).toBe("needs-verify");
+    expect(closed.nextStep).not.toMatch(/delete/i);
+    expect(closed.signals.some((s) => /do not delete/i.test(s))).toBe(true);
+
+    git(repo, "checkout", "main");
+    git(repo, "merge", "--squash", "feat/closed");
+    git(repo, "commit", "-m", "squash feat/closed");
+    git(repo, "push", "origin", "main");
+    git(repo, "checkout", "feat/closed");
+    const squashed = statusJson(repo);
+    expect(squashed.facts.git).toMatchObject({ commitsAhead: 1, workInBase: true });
+    expect(squashed.stage).toBe("merged-cleanup");
+
+    git(repo, "checkout", "main");
+    fs.writeFileSync(path.join(repo, "src", "later.ts"), "export const later = true;\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "later work on main");
+    git(repo, "push", "origin", "main");
+    git(repo, "reset", "--hard", "HEAD~1");
+    git(repo, "checkout", "-b", "feat/brand-new");
+    const unstarted = statusJson(repo);
+    expect(unstarted.facts.git).toMatchObject({ baseRef: "origin/main", commitsAhead: 0, commitsBehind: 1 });
+    expect(unstarted.stage).toBe("ready-for-task");
+    expect(unstarted.nextStep).toContain("origin/main");
+  });
+
+  it("marks the proof stale when a later commit reverts a file back to its base content", () => {
+    const repo = initBootstrappedRepo("pb-status-revert-");
+    git(repo, "checkout", "-b", "feat/checkout");
+    const configPath = path.join(repo, "src", "config.ts");
+    fs.writeFileSync(configPath, "export const ENABLE_DISCOUNT = true;\n");
+    fs.writeFileSync(path.join(repo, "src", "checkout.ts"), "export const total = 2;\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "discount");
+
+    const started = Date.now();
+    setWorkTimes(repo, new Date(started - 300_000));
+    const latestDir = writeProof(repo, "PASS", new Date(started - 200_000));
+    fs.writeFileSync(path.join(latestDir, "grade.json"), JSON.stringify({ verdict: "PASS" }));
+    expect(statusJson(repo).stage).toBe("ready-for-pr");
+
+    fs.writeFileSync(configPath, "export const ENABLE_DISCOUNT = false;\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "turn the discount back off");
+    const reverted = statusJson(repo);
+    expect(reverted.stage).toBe("needs-verify");
+    expect(reverted.facts.proof).toMatchObject({ state: "stale", staleFile: "src/config.ts" });
+  });
+
+  it("reports the repository stage when run from a subdirectory", () => {
+    const repo = initBootstrappedRepo("pb-status-subdir-");
+    const fromSubdir = statusJson(path.join(repo, "src"));
+    expect(fromSubdir.stage).toBe("ready-for-task");
+    expect(fromSubdir.dir).toBe(fs.realpathSync(repo));
+
+    git(repo, "checkout", "-b", "feat/subdir");
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "demo", scripts: { extra: "true" } }));
+    const withWork = statusJson(path.join(repo, "src"));
+    expect(withWork.stage).toBe("needs-verify");
+    expect(withWork.facts.doors).not.toBeNull();
+  });
+
+  it("does not treat leftover proof artifacts as a bootstrapped repo", () => {
+    const repo = makeTempDir("pb-status-leftover-");
+    git(repo, "init", "-b", "main");
+    git(repo, "config", "user.name", "Test");
+    git(repo, "config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "demo", scripts: {} }));
+    fs.writeFileSync(path.join(repo, ".gitignore"), ".verify/artifacts/\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "initial");
+    writeProof(repo, "PASS", new Date());
+
+    const leftover = statusJson(repo);
+    expect(leftover.stage).toBe("needs-bootstrap");
+  });
+
+  it("handles an unbootstrapped repo with a very large untracked tree", () => {
+    const repo = makeTempDir("pb-status-large-");
+    git(repo, "init", "-b", "main");
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "demo" }));
+    const bulky = path.join(repo, "node_modules", "x".repeat(200));
+    fs.mkdirSync(bulky, { recursive: true });
+    for (let i = 0; i < 4500; i++) {
+      fs.writeFileSync(path.join(bulky, `${i}-${"y".repeat(40)}.js`), "");
+    }
+
+    const large = statusJson(repo);
+    expect(large.stage).toBe("needs-bootstrap");
+    expect(large.signals.some((s) => s.includes("4501 uncommitted files"))).toBe(true);
+  });
+
+  it("warns when the one-way-door config is broken or missing instead of skipping the check", () => {
+    const repo = initBootstrappedRepo("pb-status-doors-");
+    git(repo, "checkout", "-b", "feat/doors");
+    fs.writeFileSync(path.join(repo, "src", "checkout.ts"), "export const total = 3;\n");
+    const doorsPath = path.join(repo, ".verify", "one-way-doors.yml");
+
+    fs.writeFileSync(doorsPath, "rules: [not, a, valid, rule\n");
+    const broken = statusJson(repo);
+    expect(broken.facts.doors).toBeNull();
+    expect(broken.doorWarning).toContain(".verify/one-way-doors.yml");
+    expect(broken.doorWarning).toMatch(/not checked/i);
+
+    fs.rmSync(doorsPath);
+    const missing = statusJson(repo);
+    expect(missing.doorWarning).toMatch(/missing/i);
   });
 });

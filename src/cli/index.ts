@@ -433,20 +433,25 @@ function findLegacyEslintConfig(targetDir: string): string | null {
 
 const NEXT_TYPECHECK_SCRIPT = "next typegen && tsc --noEmit";
 
-function detectNextMajor(deps: Record<string, string>, devDeps: Record<string, string>): number | null {
+function detectNextVersion(
+  deps: Record<string, string>,
+  devDeps: Record<string, string>
+): { major: number; minor: number | null } | null {
   const spec = deps.next ?? devDeps.next;
   if (typeof spec !== "string") return null;
-  const match = /(\d+)(?:\.|$)/.exec(spec);
-  return match ? Number.parseInt(match[1]!, 10) : null;
+  const match = /(\d+)(?:\.(\d+))?/.exec(spec);
+  if (!match) return null;
+  return { major: Number.parseInt(match[1]!, 10), minor: match[2] === undefined ? null : Number.parseInt(match[2], 10) };
 }
 
 /**
  * Decide how `init` should treat the Next.js typecheck script: wire `next typegen` in front of a missing or
- * plain `tsc --noEmit` script, and leave any other script untouched with a note.
+ * plain `tsc --noEmit` script, and leave any other script untouched with a note. `nextVersion` is the first
+ * version named in the `next` dependency range; anything below 15.5 lacks `next typegen` and is left alone.
  */
 function planNextTypecheckScript(
   scripts: Record<string, string>,
-  options: { hasTsconfig: boolean; nextMajor: number | null }
+  options: { hasTsconfig: boolean; nextVersion: { major: number; minor: number | null } | null }
 ): { key: string; value: string | null; note: string | null } | null {
   const key = hasNonEmptyScript(scripts, "typecheck")
     ? "typecheck"
@@ -458,11 +463,13 @@ function planNextTypecheckScript(
   if (current !== null && /\bnext\s+typegen\b/.test(current)) return null;
 
   const scriptKey = key ?? "typecheck";
-  if (options.nextMajor !== null && options.nextMajor < 15) {
+  const version = options.nextVersion;
+  if (version !== null && (version.major < 15 || (version.major === 15 && version.minor !== null && version.minor < 5))) {
+    if (key === null) return null;
     return {
       key: scriptKey,
       value: null,
-      note: `Detected next@${options.nextMajor}; \`next typegen\` needs Next.js 15.5+, so the '${scriptKey}' script was left as is. After upgrading, use '${NEXT_TYPECHECK_SCRIPT}' so fresh checkouts regenerate the gitignored next-env.d.ts before tsc runs.`,
+      note: `Detected next@${version.major}${version.minor === null ? "" : `.${version.minor}`}; \`next typegen\` needs Next.js 15.5+, so the '${scriptKey}' script was left as is. After upgrading, use '${NEXT_TYPECHECK_SCRIPT}' so fresh checkouts regenerate the gitignored next-env.d.ts before tsc runs.`,
     };
   }
   if (current !== null && current !== "tsc --noEmit") {
@@ -609,14 +616,14 @@ function cmdInit(args: string[]): number {
     const hasTsconfig = fs.existsSync(path.join(targetDir, "tsconfig.json"));
     const nextTypecheck =
       stack === "nextjs"
-        ? planNextTypecheckScript(parsedPkg.scripts ?? {}, { hasTsconfig, nextMajor: detectNextMajor(deps, devDeps) })
+        ? planNextTypecheckScript(parsedPkg.scripts ?? {}, { hasTsconfig, nextVersion: detectNextVersion(deps, devDeps) })
         : null;
     if (nextTypecheck?.note) notes.push(nextTypecheck.note);
     const existingScripts =
       nextTypecheck?.value != null
         ? { ...(parsedPkg.scripts ?? {}), [nextTypecheck.key]: nextTypecheck.value }
         : (parsedPkg.scripts ?? {});
-    if (stack !== "nextjs" && !existingScripts.typecheck && !existingScripts["type-check"] && hasTsconfig) {
+    if (!nextTypecheck && !existingScripts.typecheck && !existingScripts["type-check"] && hasTsconfig) {
       notes.push(
         "Found tsconfig.json without a 'typecheck' or 'type-check' script; add `'typecheck': 'tsc --noEmit'` so verify:static typechecks the repo."
       );
@@ -810,6 +817,19 @@ function runGitText(cwd: string, gitArgs: string[]): { ok: boolean; stdout: stri
   }
 }
 
+const GIT_LIST_MAX_BUFFER = 512 * 1024 * 1024;
+
+function gitListOutput(cwd: string, gitArgs: string[]): Buffer {
+  return execFileSync("git", gitArgs, { cwd, maxBuffer: GIT_LIST_MAX_BUFFER, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+function gitPathList(cwd: string, gitArgs: string[]): string[] {
+  return gitListOutput(cwd, gitArgs)
+    .toString("utf8")
+    .split("\0")
+    .filter((entry) => entry.length > 0);
+}
+
 function parsePorcelainZ(buf: Buffer): string[] {
   const parts = buf
     .toString("utf8")
@@ -863,7 +883,8 @@ function resolveDefaultBaseRef(cwd: string): string | undefined {
 function resolveChangedFilesAndDiffs(
   cwd: string,
   baseRef: string | undefined,
-  explicitFilesCsv: string | undefined
+  explicitFilesCsv: string | undefined,
+  withDiffs = true
 ): { files: string[]; diffByFile: Record<string, DiffInput>; baseRefUsed?: string } {
   const diffByFile: Record<string, DiffInput> = {};
   let files: string[];
@@ -892,19 +913,11 @@ function resolveChangedFilesAndDiffs(
       if (!verifyBase.ok) {
         throw new Error(`Invalid or unavailable git base ref '${resolvedBaseRef}'.`);
       }
-      const committedBuf = execFileSync(
-        "git",
-        ["diff", "--no-renames", "--name-only", "-z", `${resolvedBaseRef}...HEAD`],
-        { cwd }
-      );
-      for (const f of committedBuf.toString("utf8").split("\0")) {
-        if (f) collected.add(f);
+      for (const f of gitPathList(cwd, ["diff", "--no-renames", "--name-only", "-z", `${resolvedBaseRef}...HEAD`])) {
+        collected.add(f);
       }
     }
-    const porcelainBuf = execFileSync("git", ["status", "--porcelain", "-uall", "-z"], {
-      cwd,
-    });
-    for (const f of parsePorcelainZ(porcelainBuf)) {
+    for (const f of parsePorcelainZ(gitListOutput(cwd, ["status", "--porcelain", "-uall", "-z"]))) {
       collected.add(f);
     }
     files = [...collected].sort();
@@ -926,7 +939,7 @@ function resolveChangedFilesAndDiffs(
     diffAnchor = "HEAD";
   }
 
-  for (const file of files) {
+  for (const file of withDiffs ? files : []) {
     if (diffAnchor) {
       const diffRes = runGitText(cwd, ["diff", "--no-renames", "--unified=3", diffAnchor, "--", file]);
       if (diffRes.ok && diffRes.stdout.trim().length > 0) {
@@ -998,11 +1011,22 @@ function countRevisions(cwd: string, range: string): number {
   return Number.isNaN(count) ? 0 : count;
 }
 
+function isTipOnBaseMainline(cwd: string, baseRef: string, commitsBehind: number): boolean {
+  const head = runGitText(cwd, ["rev-parse", "HEAD"]).stdout.trim();
+  const mainline = gitListOutput(cwd, ["rev-list", "--first-parent", `--max-count=${commitsBehind + 1}`, baseRef]);
+  return mainline.toString("utf8").split("\n").includes(head);
+}
+
+/**
+ * Gather the git facts `status` classifies from `root` (a work tree's top level, or any non-git directory).
+ * `forProof` adds what only a bootstrapped repo needs: per-file diffs for the door check and the tracked file list.
+ */
 function collectGitStatusFacts(
-  dir: string,
-  baseArg: string | undefined
-): { git: RepoGitFacts; workRoot: string; workFiles: string[]; diffByFile: Record<string, DiffInput> } {
-  const insideGit = runGitText(dir, ["rev-parse", "--is-inside-work-tree"]);
+  root: string,
+  baseArg: string | undefined,
+  forProof: boolean
+): { git: RepoGitFacts; workFiles: string[]; trackedFiles: string[]; diffByFile: Record<string, DiffInput> } {
+  const insideGit = runGitText(root, ["rev-parse", "--is-inside-work-tree"]);
   if (!insideGit.ok || insideGit.stdout.trim() !== "true") {
     if (baseArg !== undefined) {
       throw new Error(`--base '${baseArg}' requires a git working tree.`);
@@ -1019,50 +1043,63 @@ function collectGitStatusFacts(
         uncommittedFiles: 0,
         commitsAhead: 0,
         commitsBehind: 0,
+        workInBase: false,
+        tipOnBaseMainline: false,
       },
-      workRoot: dir,
       workFiles: [],
+      trackedFiles: [],
       diffByFile: {},
     };
   }
 
-  const hasCommits = runGitText(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok;
-  const branchRes = runGitText(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  const hasCommits = runGitText(root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok;
+  const branchRes = runGitText(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : null;
-  const toplevel = runGitText(dir, ["rev-parse", "--show-toplevel"]);
-  const workRoot = toplevel.ok && toplevel.stdout.trim() ? toplevel.stdout.trim() : dir;
 
-  const gitDir = runGitText(dir, ["rev-parse", "--git-dir"]);
-  const commonDir = runGitText(dir, ["rev-parse", "--git-common-dir"]);
+  const gitDir = runGitText(root, ["rev-parse", "--git-dir"]);
+  const commonDir = runGitText(root, ["rev-parse", "--git-common-dir"]);
   const linkedWorktree =
-    gitDir.ok && commonDir.ok && path.resolve(dir, gitDir.stdout.trim()) !== path.resolve(dir, commonDir.stdout.trim());
+    gitDir.ok && commonDir.ok && path.resolve(root, gitDir.stdout.trim()) !== path.resolve(root, commonDir.stdout.trim());
 
   const upstreamTrack =
-    branch === null ? "" : runGitText(dir, ["for-each-ref", "--format=%(upstream:track)", `refs/heads/${branch}`]).stdout;
+    branch === null ? "" : runGitText(root, ["for-each-ref", "--format=%(upstream:track)", `refs/heads/${branch}`]).stdout;
 
-  const { files, diffByFile, baseRefUsed } = resolveChangedFilesAndDiffs(dir, baseArg, undefined);
+  const { files, diffByFile, baseRefUsed } = resolveChangedFilesAndDiffs(root, baseArg, undefined, forProof);
   const uncommitted = new Set(
-    parsePorcelainZ(execFileSync("git", ["status", "--porcelain", "-uall", "-z"], { cwd: dir })).filter(
+    parsePorcelainZ(gitListOutput(root, ["status", "--porcelain", "-uall", "-z"])).filter(
       (file) => !isProofArtifactPath(file)
     )
   );
   const baseRef = baseRefUsed ?? null;
+  const comparable = baseRef !== null && hasCommits;
+  const commitsAhead = comparable ? countRevisions(root, `${baseRef}..HEAD`) : 0;
+  const commitsBehind = comparable ? countRevisions(root, `HEAD..${baseRef}`) : 0;
+
+  let workInBase = false;
+  if (comparable) {
+    const differsFromBase = new Set(gitPathList(root, ["diff", "--no-renames", "--name-only", "-z", baseRef, "HEAD"]));
+    workInBase = gitPathList(root, ["diff", "--no-renames", "--name-only", "-z", `${baseRef}...HEAD`]).every(
+      (file) => !differsFromBase.has(file)
+    );
+  }
 
   return {
     git: {
       isGitRepo: true,
       hasCommits,
       branch,
-      defaultBranch: detectDefaultBranchName(dir),
+      defaultBranch: detectDefaultBranchName(root),
       baseRef,
       linkedWorktree,
       upstreamGone: upstreamTrack.includes("[gone]"),
       uncommittedFiles: uncommitted.size,
-      commitsAhead: baseRef && hasCommits ? countRevisions(dir, `${baseRef}..HEAD`) : 0,
-      commitsBehind: baseRef && hasCommits ? countRevisions(dir, `HEAD..${baseRef}`) : 0,
+      commitsAhead,
+      commitsBehind,
+      workInBase,
+      tipOnBaseMainline: comparable && isTipOnBaseMainline(root, baseRef, commitsBehind),
     },
-    workRoot,
     workFiles: files.filter((file) => !isProofArtifactPath(file)),
+    trackedFiles: forProof ? gitPathList(root, ["ls-files", "-z"]) : [],
     diffByFile,
   };
 }
@@ -1081,28 +1118,38 @@ function cmdStatus(args: string[]): number {
     return 1;
   }
 
-  const { git, workRoot, workFiles, diffByFile } = collectGitStatusFacts(dir, flags.values.base);
-  const doorsConfigPath = path.join(dir, ".verify", "one-way-doors.yml");
+  const toplevel = runGitText(dir, ["rev-parse", "--show-toplevel"]);
+  const root = toplevel.ok && toplevel.stdout.trim() ? path.resolve(toplevel.stdout.trim()) : dir;
+  const files = readRepoFileFacts(root);
+  const { git, workFiles, trackedFiles, diffByFile } = collectGitStatusFacts(root, flags.values.base, files.hasVerifyDir);
+
+  const doorsConfigPath = path.join(root, ".verify", "one-way-doors.yml");
   let doors: DoorEvaluationResult | null = null;
-  if (git.isGitRepo && workFiles.length > 0 && fs.existsSync(doorsConfigPath)) {
-    try {
-      doors = evaluateOneWayDoors(parseOneWayDoorsConfig(fs.readFileSync(doorsConfigPath, "utf8")), workFiles, diffByFile);
-    } catch {
-      doors = null;
+  let doorsError: string | null = null;
+  if (files.hasVerifyDir && git.isGitRepo && workFiles.length > 0) {
+    if (!fs.existsSync(doorsConfigPath)) {
+      doorsError = "`.verify/one-way-doors.yml` is missing";
+    } else {
+      try {
+        doors = evaluateOneWayDoors(parseOneWayDoorsConfig(fs.readFileSync(doorsConfigPath, "utf8")), workFiles, diffByFile);
+      } catch (err) {
+        doorsError = `\`.verify/one-way-doors.yml\` could not be read (${err instanceof Error ? err.message : String(err)})`;
+      }
     }
   }
 
   const status = classifyRepoStatus({
-    files: readRepoFileFacts(dir),
+    files,
     git,
-    proof: readProofFacts(dir, workRoot, workFiles),
+    proof: readProofFacts(root, root, [...workFiles, ...trackedFiles]),
     doors,
+    doorsError,
   });
 
   if (flags.booleans.has("json")) {
-    console.log(JSON.stringify({ dir, ...status }, null, 2));
+    console.log(JSON.stringify({ dir: root, ...status }, null, 2));
   } else {
-    console.log(`potetobuild status for ${dir}\n\n${renderRepoStatusText(status)}`);
+    console.log(`potetobuild status for ${root}\n\n${renderRepoStatusText(status)}`);
   }
   return 0;
 }

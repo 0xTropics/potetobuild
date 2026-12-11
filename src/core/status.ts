@@ -31,6 +31,8 @@ export interface RepoGitFacts {
   uncommittedFiles: number;
   commitsAhead: number;
   commitsBehind: number;
+  workInBase: boolean;
+  tipOnBaseMainline: boolean;
 }
 
 export type ProofState = "missing" | "invalid" | "failing" | "stale" | "passing";
@@ -48,6 +50,7 @@ export interface RepoStatusFacts {
   git: RepoGitFacts;
   proof: ProofFacts;
   doors: DoorEvaluationResult | null;
+  doorsError: string | null;
 }
 
 export interface ThreadAdvice {
@@ -99,14 +102,6 @@ function listDirNames(dir: string): string[] {
   }
 }
 
-function isDirectory(target: string): boolean {
-  try {
-    return fs.statSync(target).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 function isFile(target: string): boolean {
   try {
     return fs.statSync(target).isFile();
@@ -130,15 +125,17 @@ export function readRepoFileFacts(rootDir: string): RepoFileFacts {
 
   return {
     hasPackageJson: isFile(path.join(absRoot, "package.json")),
-    hasVerifyDir: isDirectory(path.join(absRoot, ".verify")),
+    hasVerifyDir: listDirNames(path.join(absRoot, ".verify")).some((name) => name !== "artifacts"),
     specFiles,
     hasProjectFiles: rootNames.some((name) => !NON_PROJECT_ENTRY_RE.test(name) && !SPEC_BASENAMES.has(name.toLowerCase())),
   };
 }
 
-function readGradeVerdict(latestDir: string): GradeVerdict | null {
+function readGradeVerdict(latestDir: string, proofTimeMs: number): GradeVerdict | null {
+  const gradePath = path.join(latestDir, "grade.json");
   try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(latestDir, "grade.json"), "utf8")) as unknown;
+    if (Math.floor(fs.statSync(gradePath).mtimeMs) < proofTimeMs) return null;
+    const parsed = JSON.parse(fs.readFileSync(gradePath, "utf8")) as unknown;
     if (!parsed || typeof parsed !== "object") return null;
     const verdict = (parsed as { verdict?: unknown }).verdict;
     return verdict === "PASS" || verdict === "CHANGES_REQUIRED" ? verdict : null;
@@ -151,6 +148,7 @@ function readGradeVerdict(latestDir: string): GradeVerdict | null {
  * Read `.verify/artifacts/latest/` under `rootDir` and decide whether its Proof Bundle passes and is at least
  * as new as every `workFiles` path (relative to `workRoot`); also read the grade recorded beside it.
  * A deleted work file is dated by its nearest existing parent directory, whose mtime changes on deletion.
+ * A grade written before the Proof Bundle's timestamp belongs to an older proof and is ignored.
  */
 export function readProofFacts(rootDir: string, workRoot: string, workFiles: string[]): ProofFacts {
   const latestDir = path.join(path.resolve(rootDir), LATEST_PROOF_DIR);
@@ -174,7 +172,7 @@ export function readProofFacts(rootDir: string, workRoot: string, workFiles: str
     return { state: "invalid", grade: null };
   }
 
-  const grade = readGradeVerdict(latestDir);
+  const grade = readGradeVerdict(latestDir, proofTimeMs);
   if (bundle.overallStatus !== "PASS") {
     return { state: "failing", timestamp, grade };
   }
@@ -213,7 +211,11 @@ function describeGit(git: RepoGitFacts): string[] {
     signals.push(`Commits compared with \`${git.baseRef}\`: ${git.commitsAhead} ahead, ${git.commitsBehind} behind.`);
   }
   if (git.upstreamGone) {
-    signals.push("The upstream branch was deleted on the remote, which usually means its PR was merged or closed.");
+    signals.push(
+      git.commitsAhead > 0 && !git.workInBase
+        ? `The upstream branch was deleted on the remote, but this branch's commits are not in \`${git.baseRef ?? "the base"}\`; do not delete it unless that work is no longer wanted.`
+        : "The upstream branch was deleted on the remote, which usually means its PR was merged or closed."
+    );
   }
   return signals;
 }
@@ -237,20 +239,29 @@ function describeProof(proof: ProofFacts): string[] {
       );
       break;
     case "passing":
-      signals.push(`The latest Proof Bundle (${proofPath}) passes and is newer than every changed file.`);
+      signals.push(`The latest Proof Bundle (${proofPath}) passes and no tracked or changed file was modified after it.`);
       break;
   }
   if (proof.state === "passing") {
     signals.push(
       proof.grade === null
-        ? "No independent grade is recorded for this Proof Bundle (`.verify/artifacts/latest/grade.json`)."
+        ? "No independent grade written after this Proof Bundle is recorded (`.verify/artifacts/latest/grade.json`)."
         : `Independent grade recorded: ${proof.grade}.`
     );
   }
   return signals;
 }
 
-function describeDoors(doors: DoorEvaluationResult | null): { signals: string[]; warning: string | null } {
+function describeDoors(
+  doors: DoorEvaluationResult | null,
+  doorsError: string | null
+): { signals: string[]; warning: string | null } {
+  if (doorsError) {
+    return {
+      signals: ["One-way doors: not checked."],
+      warning: `One-way doors were not checked: ${doorsError}. Fix \`.verify/one-way-doors.yml\` before opening a PR, because high-risk changes are not being flagged.`,
+    };
+  }
   if (!doors) return { signals: [], warning: null };
   if (doors.classification === "TWO_WAY_DOOR") {
     return { signals: [`One-way doors: TWO_WAY_DOOR (${plural(doors.checkedFiles, "changed file")} checked).`], warning: null };
@@ -305,11 +316,13 @@ function classifyBootstrapped(facts: RepoStatusFacts): Omit<RepoStatus, "signals
   }
 
   const dirty = git.uncommittedFiles > 0;
-  const merged = git.upstreamGone || (git.commitsAhead === 0 && git.commitsBehind > 0);
+  const merged =
+    git.baseRef !== null &&
+    (git.commitsAhead > 0 ? git.workInBase : git.upstreamGone || (git.commitsBehind > 0 && !git.tipOnBaseMainline));
   if (!dirty && !onDefault && git.branch !== null && merged) {
     return {
       stage: "merged-cleanup",
-      summary: `Everything on ${branchLabel} is already merged or its remote branch is gone.`,
+      summary: `Everything on ${branchLabel} is already in \`${git.baseRef ?? "the base"}\`.`,
       nextStep: `Switch to ${defaultLabel}, fast-forward it (\`git pull --ff-only\`), and delete the merged branch ${branchLabel}${git.linkedWorktree ? " together with this worktree" : ""}.`,
       thread: { action: "fresh", detail: "this work is finished; start the next task in a new thread and branch after cleanup." },
     };
@@ -328,7 +341,10 @@ function classifyBootstrapped(facts: RepoStatusFacts): Omit<RepoStatus, "signals
       return {
         stage: "ready-for-task",
         summary: `${branchLabel} is clean and has no changes yet.`,
-        nextStep: `Build the task on ${branchLabel}, then run \`pb-verify\`.`,
+        nextStep:
+          git.commitsBehind > 0
+            ? `Update ${branchLabel} from \`${git.baseRef ?? "its base"}\` (it is ${plural(git.commitsBehind, "commit")} behind), then build the task and run \`pb-verify\`.`
+            : `Build the task on ${branchLabel}, then run \`pb-verify\`.`,
         thread: { action: "stay", detail: "this branch is already set up for the task." },
       };
     }
@@ -368,9 +384,10 @@ function classifyBootstrapped(facts: RepoStatusFacts): Omit<RepoStatus, "signals
   return {
     stage: "ready-for-pr",
     summary: "The change is verified and independently graded.",
-    nextStep: onDefault
-      ? `Move this work to a feature branch, then push it and open a pull request against ${defaultLabel} (ask the owner before pushing).`
-      : `${commitFirst} ${branchLabel} and open a pull request against ${defaultLabel} (ask the owner before pushing).`,
+    nextStep:
+      onDefault || git.branch === null
+        ? `Move this work to a feature branch, then push it and open a pull request against ${defaultLabel} (ask the owner before pushing).`
+        : `${commitFirst} ${branchLabel} and open a pull request against ${defaultLabel} (ask the owner before pushing).`,
     thread: { action: "stay", detail: "open the PR from the thread that holds the proof and grade." },
   };
 }
@@ -393,7 +410,7 @@ export function classifyRepoStatus(facts: RepoStatusFacts): RepoStatus {
         ? "There is no package.json, but other project files are present."
         : "There is no package.json."
   );
-  signals.push(files.hasVerifyDir ? "`.verify/` is present (bootstrapped)." : "`.verify/` is missing (not bootstrapped).");
+  signals.push(files.hasVerifyDir ? "`.verify/` is present (bootstrapped)." : "`.verify/` config is missing (not bootstrapped).");
 
   const hasWork = git.isGitRepo && (git.uncommittedFiles > 0 || git.commitsAhead > 0);
   const tracksWork = files.hasVerifyDir && hasWork && core.stage !== "merged-cleanup";
@@ -403,7 +420,7 @@ export function classifyRepoStatus(facts: RepoStatusFacts): RepoStatus {
       signals.push("These changes sit on the default branch; move them to a feature branch before opening a PR.");
     }
   }
-  const doors = describeDoors(tracksWork ? facts.doors : null);
+  const doors = describeDoors(tracksWork ? facts.doors : null, tracksWork ? facts.doorsError : null);
   signals.push(...doors.signals);
 
   return { ...core, signals, doorWarning: doors.warning, facts };

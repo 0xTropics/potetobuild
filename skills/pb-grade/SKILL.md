@@ -16,6 +16,7 @@ The builder never grades its own work. Agents skew positive when judging code an
 
 2. **Dispatch fresh read-only `delegate_task`:**
    - Use `mode: "async"`, `role: "review"`, `isolation: "shared"`.
+   - Set reasoning effort to medium in `target.options` unless the user explicitly asks for `high`: `thought_level: "medium"` for Antigravity/Gemini models, `effort: "medium"` for Claude models (for other providers, the matching option `orchestrator_capabilities` lists).
    - Pass ONLY objective artifacts — never pass the builder's explanations or justifications:
      - Repository path and changed file list / git diff range
      - Spec / acceptance criteria
