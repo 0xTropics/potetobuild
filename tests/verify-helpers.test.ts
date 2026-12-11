@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -5,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  computeWorkTreeFingerprint,
   createProofRun,
   startManagedProcess,
   stopManagedProcess,
@@ -67,6 +69,69 @@ describe("verify runtime helpers", () => {
     expect(fs.readFileSync(finalized.proofMdPath, "utf8")).toContain("Smoke check");
     expect(fs.lstatSync(path.join(baseDir, "latest")).isSymbolicLink()).toBe(true);
     expect(fs.readlinkSync(path.join(baseDir, "latest"))).toBe("run-test-1");
+  });
+
+  it("fingerprints work-tree content and records it in the Proof Bundle", () => {
+    const outside = makeTempDir();
+    expect(computeWorkTreeFingerprint(outside)).toBeNull();
+    const outsideRun = createProofRun(path.join(outside, "artifacts"), "demo");
+    outsideRun.addCheck({ id: "c", name: "Check", kind: "runtime", status: "PASS" });
+    expect(outsideRun.finalize().bundle.workTreeFingerprint).toBeUndefined();
+
+    const repo = makeTempDir();
+    const git = (...args: string[]): void => {
+      execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+    };
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(repo, ".gitignore"), ".verify/artifacts/\nignored.log\n");
+    fs.mkdirSync(path.join(repo, "src"));
+    const tracked = path.join(repo, "src", "a.ts");
+    fs.writeFileSync(tracked, "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-m", "initial");
+
+    const base = computeWorkTreeFingerprint(repo);
+    expect(base).toMatch(/^[0-9a-f]{64}$/);
+    expect(computeWorkTreeFingerprint(path.join(repo, "src"))).toBe(base);
+
+    const run = createProofRun(path.join(repo, ".verify", "artifacts"), "demo");
+    run.saveArtifact("log.txt", "log", "Log", "log");
+    run.addCheck({ id: "c", name: "Check", kind: "runtime", status: "PASS" });
+    expect(run.finalize().bundle.workTreeFingerprint).toBe(base);
+    expect(computeWorkTreeFingerprint(repo)).toBe(base);
+
+    fs.writeFileSync(path.join(repo, "ignored.log"), "noise\n");
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(tracked, later, later);
+    expect(computeWorkTreeFingerprint(repo)).toBe(base);
+
+    fs.writeFileSync(tracked, "export const a = 2;\n");
+    const edited = computeWorkTreeFingerprint(repo);
+    expect(edited).not.toBe(base);
+    git("commit", "-am", "edit");
+    expect(computeWorkTreeFingerprint(repo)).toBe(edited);
+    fs.writeFileSync(tracked, "export const a = 1;\n");
+    expect(computeWorkTreeFingerprint(repo)).toBe(base);
+
+    const untracked = path.join(repo, "src", "b.ts");
+    fs.writeFileSync(untracked, "export const b = 1;\n");
+    const withUntracked = computeWorkTreeFingerprint(repo);
+    expect(withUntracked).not.toBe(base);
+    git("add", "-A");
+    expect(computeWorkTreeFingerprint(repo)).toBe(withUntracked);
+    fs.renameSync(untracked, path.join(repo, "src", "c.ts"));
+    expect(computeWorkTreeFingerprint(repo)).not.toBe(withUntracked);
+    fs.rmSync(path.join(repo, "src", "c.ts"));
+    expect(computeWorkTreeFingerprint(repo)).toBe(base);
+
+    fs.symlinkSync("a.ts", path.join(repo, "src", "link.ts"));
+    const linked = computeWorkTreeFingerprint(repo);
+    expect(linked).not.toBe(base);
+    fs.rmSync(path.join(repo, "src", "link.ts"));
+    fs.symlinkSync("missing.ts", path.join(repo, "src", "link.ts"));
+    expect(computeWorkTreeFingerprint(repo)).not.toBe(linked);
   });
 
   it("spawns and cleanly stops a managed HTTP server process", async () => {

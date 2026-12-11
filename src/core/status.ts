@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { DoorEvaluationResult } from "./doors.js";
-import { isSubpath, validateProofBundle } from "./proof.js";
+import { validateProofBundle } from "./proof.js";
 
 export type RepoStage =
   | "empty-repo"
@@ -35,13 +35,12 @@ export interface RepoGitFacts {
   tipOnBaseMainline: boolean;
 }
 
-export type ProofState = "missing" | "invalid" | "failing" | "stale" | "passing";
+export type ProofState = "missing" | "invalid" | "failing" | "unfingerprinted" | "stale" | "passing";
 export type GradeVerdict = "PASS" | "CHANGES_REQUIRED";
 
 export interface ProofFacts {
   state: ProofState;
   timestamp?: string;
-  staleFile?: string;
   grade: GradeVerdict | null;
 }
 
@@ -78,20 +77,6 @@ const LATEST_PROOF_DIR = path.join(".verify", "artifacts", "latest");
  */
 export function isProofArtifactPath(file: string): boolean {
   return PROOF_ARTIFACT_PATH_RE.test(file.replace(/\\/g, "/"));
-}
-
-function latestChangeMs(absWorkRoot: string, rel: string): number | null {
-  let cursor = path.resolve(absWorkRoot, rel);
-  while (isSubpath(absWorkRoot, cursor)) {
-    try {
-      return Math.floor(fs.statSync(cursor).mtimeMs);
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return null;
-      cursor = parent;
-    }
-  }
-  return null;
 }
 
 function listDirNames(dir: string): string[] {
@@ -134,7 +119,7 @@ export function readRepoFileFacts(rootDir: string): RepoFileFacts {
 function readGradeVerdict(latestDir: string, proofTimeMs: number): GradeVerdict | null {
   const gradePath = path.join(latestDir, "grade.json");
   try {
-    if (Math.floor(fs.statSync(gradePath).mtimeMs) < proofTimeMs) return null;
+    if (Math.floor(fs.statSync(gradePath).mtimeMs) <= proofTimeMs) return null;
     const parsed = JSON.parse(fs.readFileSync(gradePath, "utf8")) as unknown;
     if (!parsed || typeof parsed !== "object") return null;
     const verdict = (parsed as { verdict?: unknown }).verdict;
@@ -145,21 +130,22 @@ function readGradeVerdict(latestDir: string, proofTimeMs: number): GradeVerdict 
 }
 
 /**
- * Read `.verify/artifacts/latest/` under `rootDir` and decide whether its Proof Bundle passes and is at least
- * as new as every `workFiles` path (relative to `workRoot`); also read the grade recorded beside it.
- * A deleted work file is dated by its nearest existing parent directory, whose mtime changes on deletion.
- * A grade written before the Proof Bundle's timestamp belongs to an older proof and is ignored.
+ * Read `.verify/artifacts/latest/` under `rootDir` and decide whether its Proof Bundle passes and still
+ * describes the current files: the `workTreeFingerprint` it recorded must equal `workTreeFingerprint`, the
+ * fingerprint of the work tree as it is now (null when it cannot be computed). Also read the grade recorded
+ * beside the proof; a grade not written after the Proof Bundle's timestamp belongs to an older proof and is
+ * ignored.
  */
-export function readProofFacts(rootDir: string, workRoot: string, workFiles: string[]): ProofFacts {
+export function readProofFacts(rootDir: string, workTreeFingerprint: string | null): ProofFacts {
   const latestDir = path.join(path.resolve(rootDir), LATEST_PROOF_DIR);
   const proofJsonPath = path.join(latestDir, "proof.json");
   if (!isFile(proofJsonPath) || !isFile(path.join(latestDir, "proof.md"))) {
     return { state: "missing", grade: null };
   }
 
-  let bundle: { overallStatus?: unknown; timestamp?: unknown };
+  let bundle: { overallStatus?: unknown; timestamp?: unknown; workTreeFingerprint?: unknown };
   try {
-    bundle = JSON.parse(fs.readFileSync(proofJsonPath, "utf8")) as { overallStatus?: unknown; timestamp?: unknown };
+    bundle = JSON.parse(fs.readFileSync(proofJsonPath, "utf8")) as typeof bundle;
   } catch {
     return { state: "invalid", grade: null };
   }
@@ -176,16 +162,12 @@ export function readProofFacts(rootDir: string, workRoot: string, workFiles: str
   if (bundle.overallStatus !== "PASS") {
     return { state: "failing", timestamp, grade };
   }
-
-  const absWorkRoot = path.resolve(workRoot);
-  for (const rel of [...workFiles].sort()) {
-    if (isProofArtifactPath(rel)) continue;
-    const changedMs = latestChangeMs(absWorkRoot, rel);
-    if (changedMs !== null && changedMs > proofTimeMs) {
-      return { state: "stale", timestamp, staleFile: rel.replace(/\\/g, "/"), grade };
-    }
+  if (bundle.workTreeFingerprint === undefined) {
+    return { state: "unfingerprinted", timestamp, grade };
   }
-
+  if (bundle.workTreeFingerprint !== workTreeFingerprint) {
+    return { state: "stale", timestamp, grade };
+  }
   return { state: "passing", timestamp, grade };
 }
 
@@ -209,6 +191,10 @@ function describeGit(git: RepoGitFacts): string[] {
   );
   if (git.baseRef) {
     signals.push(`Commits compared with \`${git.baseRef}\`: ${git.commitsAhead} ahead, ${git.commitsBehind} behind.`);
+  } else if (git.hasCommits && git.defaultBranch === null) {
+    signals.push(
+      "The default branch could not be determined (no `origin/HEAD`, `main`, or `master`), so this branch's commits were not compared with it."
+    );
   }
   if (git.upstreamGone) {
     signals.push(
@@ -233,13 +219,18 @@ function describeProof(proof: ProofFacts): string[] {
     case "failing":
       signals.push(`The latest Proof Bundle (${proofPath}) is failing.`);
       break;
+    case "unfingerprinted":
+      signals.push(
+        `The latest Proof Bundle (${proofPath}) records no work-tree fingerprint (it was written by an older potetobuild or outside a git work tree), so it cannot be matched to the current files.`
+      );
+      break;
     case "stale":
       signals.push(
-        `The latest Proof Bundle passed at ${proof.timestamp ?? "an unknown time"}, but \`${proof.staleFile ?? "a changed file"}\` was modified after it.`
+        `The latest Proof Bundle passed at ${proof.timestamp ?? "an unknown time"}, but the work tree has changed since then (a file was edited, added, or deleted).`
       );
       break;
     case "passing":
-      signals.push(`The latest Proof Bundle (${proofPath}) passes and no tracked or changed file was modified after it.`);
+      signals.push(`The latest Proof Bundle (${proofPath}) passes and the work tree is unchanged since it was written.`);
       break;
   }
   if (proof.state === "passing") {
@@ -329,6 +320,16 @@ function classifyBootstrapped(facts: RepoStatusFacts): Omit<RepoStatus, "signals
   }
 
   if (!dirty && git.commitsAhead === 0) {
+    if (git.hasCommits && git.baseRef === null && git.defaultBranch === null) {
+      return {
+        stage: "ready-for-task",
+        summary:
+          "The working tree is clean, but the default branch could not be determined, so commits on this branch cannot be told apart from finished work.",
+        nextStep:
+          "Run `potetobuild status --base <default-branch>` (or `git remote set-head origin -a` once) so the stage reflects this branch's commits.",
+        thread: { action: "stay", detail: "nothing needs to carry over until the base is known." },
+      };
+    }
     if (git.branch === null) {
       return {
         stage: "ready-for-task",

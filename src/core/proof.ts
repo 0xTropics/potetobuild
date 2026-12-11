@@ -28,6 +28,7 @@ export interface ProofBundle {
   timestamp: string;
   repoName: string;
   overallStatus: OverallProofStatus;
+  workTreeFingerprint?: string;
   doorsStatus?: "TWO_WAY_DOOR" | "HUMAN_REVIEW_REQUIRED";
   doorsReasons?: string[];
   flowDiagram?: string;
@@ -65,6 +66,12 @@ export function validateProofBundle(bundle: unknown, runDir: string): string[] {
   if (typeof b.repoName !== "string" || b.repoName.trim().length === 0) errors.push("Proof bundle missing 'repoName'.");
   if (b.overallStatus !== "PASS" && b.overallStatus !== "FAIL") {
     errors.push(`Proof bundle overallStatus must be PASS or FAIL, got ${String(b.overallStatus)}.`);
+  }
+  if (
+    b.workTreeFingerprint !== undefined &&
+    (typeof b.workTreeFingerprint !== "string" || b.workTreeFingerprint.trim().length === 0)
+  ) {
+    errors.push("Proof bundle 'workTreeFingerprint' must be a non-empty string when present.");
   }
   if (b.doorsStatus !== undefined && b.doorsStatus !== "TWO_WAY_DOOR" && b.doorsStatus !== "HUMAN_REVIEW_REQUIRED") {
     errors.push(`Proof bundle doorsStatus must be TWO_WAY_DOOR or HUMAN_REVIEW_REQUIRED, got ${String(b.doorsStatus)}.`);

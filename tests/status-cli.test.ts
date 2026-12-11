@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.js";
+import { createProofRun } from "../src/verify/index.js";
 
 interface StatusJson {
   dir: string;
@@ -18,13 +19,14 @@ interface StatusJson {
       isGitRepo: boolean;
       hasCommits: boolean;
       branch: string | null;
+      defaultBranch: string | null;
       baseRef: string | null;
       upstreamGone: boolean;
       commitsAhead: number;
       commitsBehind: number;
       workInBase: boolean;
     };
-    proof: { state: string; grade: string | null; staleFile?: string };
+    proof: { state: string; grade: string | null };
     doors: { classification: string } | null;
   };
 }
@@ -67,35 +69,18 @@ function statusJson(dir: string, extra: string[] = []): StatusJson {
   return JSON.parse(res.stdout) as StatusJson;
 }
 
-function writeProof(repo: string, overallStatus: "PASS" | "FAIL", timestamp: Date): string {
-  const latestDir = path.join(repo, ".verify", "artifacts", "latest");
-  fs.mkdirSync(latestDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(latestDir, "proof.json"),
-    JSON.stringify({
-      version: 1,
-      runId: "run-1",
-      timestamp: timestamp.toISOString(),
-      repoName: "demo",
-      overallStatus,
-      checks: [{ id: "c1", name: "Flow", kind: "runtime", status: overallStatus }],
-      artifacts: [],
-    })
-  );
-  fs.writeFileSync(path.join(latestDir, "proof.md"), `# Verification Proof Bundle (${overallStatus})\n`);
-  return latestDir;
+function writeProof(repo: string, overallStatus: "PASS" | "FAIL"): string {
+  const run = createProofRun(path.join(repo, ".verify", "artifacts"), "demo");
+  run.addCheck({ id: "c1", name: "Flow", kind: "runtime", status: overallStatus });
+  run.finalize();
+  return run.runDir;
 }
 
-function setWorkTimes(repo: string, when: Date): void {
-  const visit = (target: string): void => {
-    for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
-      if (entry.name === ".git" || entry.name === "artifacts") continue;
-      const full = path.join(target, entry.name);
-      if (entry.isDirectory()) visit(full);
-      fs.utimesSync(full, when, when);
-    }
-  };
-  visit(repo);
+function recordGrade(runDir: string, verdict: string, offsetMs = 60_000): void {
+  const gradePath = path.join(runDir, "grade.json");
+  fs.writeFileSync(gradePath, JSON.stringify({ verdict, grader: "other/model" }));
+  const when = new Date(Date.now() + offsetMs);
+  fs.utimesSync(gradePath, when, when);
 }
 
 function initBootstrappedRepo(prefix: string): string {
@@ -161,34 +146,27 @@ describe("potetobuild status", () => {
     expect(missingProof.facts.doors?.classification).toBe("TWO_WAY_DOOR");
     expect(missingProof.thread.action).toBe("stay");
 
-    const started = Date.now();
-    const workTime = new Date(started - 300_000);
-    const proofTime = new Date(started - 200_000);
-    setWorkTimes(repo, workTime);
-    writeProof(repo, "FAIL", proofTime);
+    writeProof(repo, "FAIL");
     expect(statusJson(repo).facts.proof.state).toBe("failing");
     expect(statusJson(repo).stage).toBe("needs-verify");
 
-    const latestDir = writeProof(repo, "PASS", proofTime);
+    const firstRunDir = writeProof(repo, "PASS");
     const needsGrade = statusJson(repo);
     expect(needsGrade.stage).toBe("needs-grade");
     expect(needsGrade.nextStep).toMatch(/pb-grade/);
 
-    const afterProof = new Date(proofTime.getTime() + 60_000);
-    fs.utimesSync(pricingPath, afterProof, afterProof);
+    fs.writeFileSync(pricingPath, "export const total = 3;\n");
     const stale = statusJson(repo);
     expect(stale.stage).toBe("needs-verify");
-    expect(stale.facts.proof).toMatchObject({ state: "stale", staleFile: "src/pricing.ts" });
-    fs.utimesSync(pricingPath, workTime, workTime);
+    expect(stale.facts.proof.state).toBe("stale");
+    fs.writeFileSync(pricingPath, "export const total = 2;\n");
+    expect(statusJson(repo).stage).toBe("needs-grade");
 
     git(repo, "add", "-A");
     git(repo, "commit", "-m", "discount");
     expect(statusJson(repo).stage).toBe("needs-grade");
 
-    const gradePath = path.join(latestDir, "grade.json");
-    fs.writeFileSync(gradePath, JSON.stringify({ verdict: "PASS", grader: "other/model" }));
-    const firstGradeTime = new Date(started - 190_000);
-    fs.utimesSync(gradePath, firstGradeTime, firstGradeTime);
+    recordGrade(firstRunDir, "PASS");
     const readyForPr = statusJson(repo);
     expect(readyForPr.stage).toBe("ready-for-pr");
     expect(readyForPr.doorWarning).toBeNull();
@@ -198,19 +176,20 @@ describe("potetobuild status", () => {
     fs.writeFileSync(path.join(repo, "supabase", "migrations", "001_init.sql"), "CREATE TABLE t(id int);\n");
     const unverifiedMigration = statusJson(repo);
     expect(unverifiedMigration.stage).toBe("needs-verify");
-    expect(unverifiedMigration.facts.proof).toMatchObject({
-      state: "stale",
-      staleFile: "supabase/migrations/001_init.sql",
-    });
+    expect(unverifiedMigration.facts.proof.state).toBe("stale");
     expect(unverifiedMigration.doorWarning).toContain("one-way-door-approved");
 
-    setWorkTimes(repo, new Date(started - 150_000));
-    writeProof(repo, "PASS", new Date(started - 100_000));
+    const reusedRun = createProofRun(path.join(repo, ".verify", "artifacts"), "demo", path.basename(firstRunDir));
+    reusedRun.addCheck({ id: "c1", name: "Flow", kind: "runtime", status: "PASS" });
+    reusedRun.finalize();
+    const staleGrade = path.join(firstRunDir, "grade.json");
+    const beforeNewProof = new Date(Date.now() - 60_000);
+    fs.utimesSync(staleGrade, beforeNewProof, beforeNewProof);
     const regrade = statusJson(repo);
     expect(regrade.stage).toBe("needs-grade");
     expect(regrade.facts.proof.grade).toBeNull();
 
-    fs.writeFileSync(gradePath, JSON.stringify({ verdict: "PASS", grader: "other/model" }));
+    recordGrade(firstRunDir, "PASS");
     const doorFlagged = statusJson(repo);
     expect(doorFlagged.stage).toBe("ready-for-pr");
     expect(doorFlagged.facts.doors?.classification).toBe("HUMAN_REVIEW_REQUIRED");
@@ -330,7 +309,7 @@ describe("potetobuild status", () => {
     expect(unstarted.nextStep).toContain("origin/main");
   });
 
-  it("marks the proof stale when a later commit reverts a file back to its base content", () => {
+  it("marks the proof stale when verified files are reverted, dropped, or deleted afterwards", () => {
     const repo = initBootstrappedRepo("pb-status-revert-");
     git(repo, "checkout", "-b", "feat/checkout");
     const configPath = path.join(repo, "src", "config.ts");
@@ -338,19 +317,109 @@ describe("potetobuild status", () => {
     fs.writeFileSync(path.join(repo, "src", "checkout.ts"), "export const total = 2;\n");
     git(repo, "add", "-A");
     git(repo, "commit", "-m", "discount");
+    fs.writeFileSync(path.join(repo, "src", "discount.ts"), "export const rate = 0.2;\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "add discount module");
+    const notesPath = path.join(repo, "supabase", "notes.sql");
+    fs.mkdirSync(path.dirname(notesPath));
+    fs.writeFileSync(notesPath, "-- untracked\n");
 
-    const started = Date.now();
-    setWorkTimes(repo, new Date(started - 300_000));
-    const latestDir = writeProof(repo, "PASS", new Date(started - 200_000));
-    fs.writeFileSync(path.join(latestDir, "grade.json"), JSON.stringify({ verdict: "PASS" }));
-    expect(statusJson(repo).stage).toBe("ready-for-pr");
+    const verify = (): void => {
+      recordGrade(writeProof(repo, "PASS"), "PASS");
+      expect(statusJson(repo).stage).toBe("ready-for-pr");
+    };
 
+    verify();
+    fs.rmSync(path.dirname(notesPath), { recursive: true });
+    const untrackedDeleted = statusJson(repo);
+    expect(untrackedDeleted.stage).toBe("needs-verify");
+    expect(untrackedDeleted.facts.proof.state).toBe("stale");
+
+    verify();
+    git(repo, "reset", "--hard", "HEAD~1");
+    const commitDropped = statusJson(repo);
+    expect(commitDropped.stage).toBe("needs-verify");
+    expect(commitDropped.facts.proof.state).toBe("stale");
+
+    verify();
     fs.writeFileSync(configPath, "export const ENABLE_DISCOUNT = false;\n");
     git(repo, "add", "-A");
     git(repo, "commit", "-m", "turn the discount back off");
     const reverted = statusJson(repo);
     expect(reverted.stage).toBe("needs-verify");
-    expect(reverted.facts.proof).toMatchObject({ state: "stale", staleFile: "src/config.ts" });
+    expect(reverted.facts.proof.state).toBe("stale");
+
+    verify();
+    const later = new Date(Date.now() + 120_000);
+    fs.utimesSync(configPath, later, later);
+    git(repo, "checkout", "main");
+    git(repo, "checkout", "feat/checkout");
+    expect(statusJson(repo).stage).toBe("ready-for-pr");
+  });
+
+  it("does not call a branch merged when its commits cancel out and the base has not moved", () => {
+    const repo = initBootstrappedRepo("pb-status-cancel-");
+    git(repo, "checkout", "-b", "feat/attempt");
+    fs.writeFileSync(path.join(repo, "src", "checkout.ts"), "export const total = 5;\n");
+    git(repo, "commit", "-am", "attempt");
+    git(repo, "revert", "--no-edit", "HEAD");
+
+    const cancelled = statusJson(repo);
+    expect(cancelled.facts.git).toMatchObject({ commitsAhead: 2, commitsBehind: 0, workInBase: false });
+    expect(cancelled.stage).not.toBe("merged-cleanup");
+    expect(cancelled.nextStep).not.toMatch(/delete/i);
+
+    git(repo, "commit", "--allow-empty", "-m", "empty");
+    expect(statusJson(repo).stage).not.toBe("merged-cleanup");
+  });
+
+  it("does not mistake the current branch for the default branch when the default is not main or master", () => {
+    const repo = makeTempDir("pb-status-trunk-");
+    git(repo, "init", "-b", "trunk");
+    git(repo, "config", "user.name", "Test");
+    git(repo, "config", "user.email", "test@example.com");
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "demo", scripts: {} }));
+    expect(runCliCaptured(["init", repo, "--stack", "node"]).code).toBe(0);
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "bootstrap");
+    git(repo, "checkout", "-b", "feat/login");
+    fs.writeFileSync(path.join(repo, "login.ts"), "export const login = true;\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "login");
+
+    const unknown = statusJson(repo);
+    expect(unknown.facts.git).toMatchObject({ defaultBranch: null, baseRef: null });
+    expect(unknown.summary).toMatch(/default branch could not be determined/i);
+    expect(unknown.nextStep).toContain("--base");
+    expect(unknown.nextStep).not.toContain("feat/login");
+
+    const withBase = statusJson(repo, ["--base", "trunk"]);
+    expect(withBase.facts.git).toMatchObject({ defaultBranch: "trunk", baseRef: "trunk", commitsAhead: 1 });
+    expect(withBase.stage).toBe("needs-verify");
+
+    recordGrade(writeProof(repo, "PASS"), "PASS");
+    const ready = statusJson(repo, ["--base", "trunk"]);
+    expect(ready.stage).toBe("ready-for-pr");
+    expect(ready.nextStep).toContain("`feat/login`");
+    expect(ready.nextStep).toContain("against `trunk`");
+
+    git(repo, "checkout", "trunk");
+    git(repo, "merge", "--no-ff", "feat/login", "-m", "Merge feat/login");
+    const onTrunk = statusJson(repo, ["--base", "trunk"]);
+    expect(onTrunk.stage).toBe("ready-for-task");
+    expect(onTrunk.thread.action).toBe("fresh");
+    git(repo, "checkout", "feat/login");
+    const merged = statusJson(repo, ["--base", "trunk"]);
+    expect(merged.stage).toBe("merged-cleanup");
+    expect(merged.nextStep).toContain("`trunk`");
+
+    const origin = path.join(makeTempDir("pb-status-trunk-origin-"), "origin.git");
+    git(repo, "init", "--bare", "-b", "trunk", origin);
+    git(repo, "remote", "add", "origin", origin);
+    git(repo, "push", "-u", "origin", "trunk");
+    git(repo, "remote", "set-head", "origin", "trunk");
+    expect(statusJson(repo).facts.git).toMatchObject({ defaultBranch: "trunk", baseRef: "origin/trunk" });
+    expect(statusJson(repo).stage).toBe("merged-cleanup");
   });
 
   it("reports the repository stage when run from a subdirectory", () => {
@@ -375,7 +444,7 @@ describe("potetobuild status", () => {
     fs.writeFileSync(path.join(repo, ".gitignore"), ".verify/artifacts/\n");
     git(repo, "add", "-A");
     git(repo, "commit", "-m", "initial");
-    writeProof(repo, "PASS", new Date());
+    writeProof(repo, "PASS");
 
     const leftover = statusJson(repo);
     expect(leftover.stage).toBe("needs-bootstrap");

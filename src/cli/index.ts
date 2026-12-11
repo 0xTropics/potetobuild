@@ -17,6 +17,7 @@ import {
   readRepoFileFacts,
   renderRepoStatusText,
 } from "../core/status.js";
+import { computeWorkTreeFingerprint } from "../verify/index.js";
 
 type StackKind = "nextjs" | "node" | "generic";
 
@@ -493,8 +494,11 @@ function detectEslintMajor(deps: Record<string, string>, devDeps: Record<string,
   return match ? Number.parseInt(match[1]!, 10) : null;
 }
 
-function detectDefaultBranchName(targetDir: string): string {
-  const isValidBranch = (b: string) => /^[A-Za-z0-9._/-]+$/.test(b) && b !== "HEAD";
+function isValidBranch(name: string): boolean {
+  return /^[A-Za-z0-9._/-]+$/.test(name) && name !== "HEAD";
+}
+
+function detectKnownDefaultBranch(targetDir: string): string | null {
   const originHead = runGitText(targetDir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
   if (originHead.ok) {
     const stripped = originHead.stdout.trim().replace(/^origin\//, "");
@@ -505,6 +509,12 @@ function detectDefaultBranchName(targetDir: string): string {
       return cand.replace(/^origin\//, "");
     }
   }
+  return null;
+}
+
+function detectDefaultBranchName(targetDir: string): string {
+  const known = detectKnownDefaultBranch(targetDir);
+  if (known !== null) return known;
   const headSym = runGitText(targetDir, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (headSym.ok) {
     const trimmed = headSym.stdout.trim();
@@ -885,9 +895,10 @@ function resolveChangedFilesAndDiffs(
   baseRef: string | undefined,
   explicitFilesCsv: string | undefined,
   withDiffs = true
-): { files: string[]; diffByFile: Record<string, DiffInput>; baseRefUsed?: string } {
+): { files: string[]; uncommitted: string[]; diffByFile: Record<string, DiffInput>; baseRefUsed?: string } {
   const diffByFile: Record<string, DiffInput> = {};
   let files: string[];
+  let uncommitted: string[] = [];
 
   const insideGit = runGitText(cwd, ["rev-parse", "--is-inside-work-tree"]);
   const inGitRepo = insideGit.ok && insideGit.stdout.trim() === "true";
@@ -917,7 +928,8 @@ function resolveChangedFilesAndDiffs(
         collected.add(f);
       }
     }
-    for (const f of parsePorcelainZ(gitListOutput(cwd, ["status", "--porcelain", "-uall", "-z"]))) {
+    uncommitted = parsePorcelainZ(gitListOutput(cwd, ["status", "--porcelain", "-uall", "-z"]));
+    for (const f of uncommitted) {
       collected.add(f);
     }
     files = [...collected].sort();
@@ -962,6 +974,7 @@ function resolveChangedFilesAndDiffs(
 
   return {
     files,
+    uncommitted,
     diffByFile,
     ...(resolvedBaseRef ? { baseRefUsed: resolvedBaseRef } : {}),
   };
@@ -1017,15 +1030,26 @@ function isTipOnBaseMainline(cwd: string, baseRef: string, commitsBehind: number
   return mainline.toString("utf8").split("\n").includes(head);
 }
 
+function branchNamedBy(cwd: string, ref: string | undefined): string | null {
+  if (ref === undefined || !isValidBranch(ref)) return null;
+  if (runGitText(cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${ref}`]).ok) return ref;
+  if (ref.includes("/") && runGitText(cwd, ["rev-parse", "--verify", "--quiet", `refs/remotes/${ref}`]).ok) {
+    return ref.slice(ref.indexOf("/") + 1);
+  }
+  return null;
+}
+
 /**
  * Gather the git facts `status` classifies from `root` (a work tree's top level, or any non-git directory).
- * `forProof` adds what only a bootstrapped repo needs: per-file diffs for the door check and the tracked file list.
+ * `withDiffs` adds the per-file diffs the one-way-door check needs, which only a bootstrapped repo uses.
+ * The default branch is the branch `--base` names, else `origin/HEAD`, `main`, or `master`; it stays null
+ * when none of those exist rather than assuming the current branch.
  */
 function collectGitStatusFacts(
   root: string,
   baseArg: string | undefined,
-  forProof: boolean
-): { git: RepoGitFacts; workFiles: string[]; trackedFiles: string[]; diffByFile: Record<string, DiffInput> } {
+  withDiffs: boolean
+): { git: RepoGitFacts; workFiles: string[]; diffByFile: Record<string, DiffInput> } {
   const insideGit = runGitText(root, ["rev-parse", "--is-inside-work-tree"]);
   if (!insideGit.ok || insideGit.stdout.trim() !== "true") {
     if (baseArg !== undefined) {
@@ -1047,7 +1071,6 @@ function collectGitStatusFacts(
         tipOnBaseMainline: false,
       },
       workFiles: [],
-      trackedFiles: [],
       diffByFile: {},
     };
   }
@@ -1064,23 +1087,17 @@ function collectGitStatusFacts(
   const upstreamTrack =
     branch === null ? "" : runGitText(root, ["for-each-ref", "--format=%(upstream:track)", `refs/heads/${branch}`]).stdout;
 
-  const { files, diffByFile, baseRefUsed } = resolveChangedFilesAndDiffs(root, baseArg, undefined, forProof);
-  const uncommitted = new Set(
-    parsePorcelainZ(gitListOutput(root, ["status", "--porcelain", "-uall", "-z"])).filter(
-      (file) => !isProofArtifactPath(file)
-    )
-  );
+  const { files, uncommitted, diffByFile, baseRefUsed } = resolveChangedFilesAndDiffs(root, baseArg, undefined, withDiffs);
   const baseRef = baseRefUsed ?? null;
   const comparable = baseRef !== null && hasCommits;
   const commitsAhead = comparable ? countRevisions(root, `${baseRef}..HEAD`) : 0;
   const commitsBehind = comparable ? countRevisions(root, `HEAD..${baseRef}`) : 0;
 
   let workInBase = false;
-  if (comparable) {
+  if (comparable && commitsAhead > 0) {
+    const branchChanges = gitPathList(root, ["diff", "--no-renames", "--name-only", "-z", `${baseRef}...HEAD`]);
     const differsFromBase = new Set(gitPathList(root, ["diff", "--no-renames", "--name-only", "-z", baseRef, "HEAD"]));
-    workInBase = gitPathList(root, ["diff", "--no-renames", "--name-only", "-z", `${baseRef}...HEAD`]).every(
-      (file) => !differsFromBase.has(file)
-    );
+    workInBase = branchChanges.length > 0 && branchChanges.every((file) => !differsFromBase.has(file));
   }
 
   return {
@@ -1088,18 +1105,17 @@ function collectGitStatusFacts(
       isGitRepo: true,
       hasCommits,
       branch,
-      defaultBranch: detectDefaultBranchName(root),
+      defaultBranch: branchNamedBy(root, baseArg) ?? detectKnownDefaultBranch(root),
       baseRef,
       linkedWorktree,
       upstreamGone: upstreamTrack.includes("[gone]"),
-      uncommittedFiles: uncommitted.size,
+      uncommittedFiles: new Set(uncommitted.filter((file) => !isProofArtifactPath(file))).size,
       commitsAhead,
       commitsBehind,
       workInBase,
       tipOnBaseMainline: comparable && isTipOnBaseMainline(root, baseRef, commitsBehind),
     },
     workFiles: files.filter((file) => !isProofArtifactPath(file)),
-    trackedFiles: forProof ? gitPathList(root, ["ls-files", "-z"]) : [],
     diffByFile,
   };
 }
@@ -1121,7 +1137,8 @@ function cmdStatus(args: string[]): number {
   const toplevel = runGitText(dir, ["rev-parse", "--show-toplevel"]);
   const root = toplevel.ok && toplevel.stdout.trim() ? path.resolve(toplevel.stdout.trim()) : dir;
   const files = readRepoFileFacts(root);
-  const { git, workFiles, trackedFiles, diffByFile } = collectGitStatusFacts(root, flags.values.base, files.hasVerifyDir);
+  const { git, workFiles, diffByFile } = collectGitStatusFacts(root, flags.values.base, files.hasVerifyDir);
+  const hasWork = git.isGitRepo && (git.uncommittedFiles > 0 || git.commitsAhead > 0);
 
   const doorsConfigPath = path.join(root, ".verify", "one-way-doors.yml");
   let doors: DoorEvaluationResult | null = null;
@@ -1141,7 +1158,7 @@ function cmdStatus(args: string[]): number {
   const status = classifyRepoStatus({
     files,
     git,
-    proof: readProofFacts(root, root, [...workFiles, ...trackedFiles]),
+    proof: readProofFacts(root, files.hasVerifyDir && hasWork ? computeWorkTreeFingerprint(root) : null),
     doors,
     doorsError,
   });

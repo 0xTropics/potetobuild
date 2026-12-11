@@ -82,6 +82,10 @@ describe("proof bundle validation and rendering", () => {
     };
 
     expect(validateProofBundle(bundle, runDir)).toEqual([]);
+    expect(validateProofBundle({ ...bundle, workTreeFingerprint: "a".repeat(64) }, runDir)).toEqual([]);
+    expect(
+      validateProofBundle({ ...bundle, workTreeFingerprint: "" }, runDir).some((e) => e.includes("workTreeFingerprint"))
+    ).toBe(true);
     const md = renderProofMarkdown(bundle);
     expect(md).toContain("Checkout discount");
     expect(md).toContain("TWO_WAY_DOOR");

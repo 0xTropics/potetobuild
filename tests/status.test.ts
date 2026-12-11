@@ -65,7 +65,7 @@ const FEATURE_BRANCH = { branch: "feat/discount", baseRef: "main" };
 
 function writeProof(
   rootDir: string,
-  bundle: { overallStatus: "PASS" | "FAIL"; timestamp: string; checkStatus?: "PASS" | "FAIL" }
+  bundle: { overallStatus: "PASS" | "FAIL"; timestamp: string; checkStatus?: "PASS" | "FAIL"; fingerprint?: string }
 ): string {
   const latestDir = path.join(rootDir, ".verify", "artifacts", "latest");
   fs.mkdirSync(latestDir, { recursive: true });
@@ -77,6 +77,7 @@ function writeProof(
       timestamp: bundle.timestamp,
       repoName: "demo",
       overallStatus: bundle.overallStatus,
+      ...(bundle.fingerprint ? { workTreeFingerprint: bundle.fingerprint } : {}),
       checks: [{ id: "c1", name: "Flow", kind: "runtime", status: bundle.checkStatus ?? bundle.overallStatus }],
       artifacts: [],
     })
@@ -147,10 +148,8 @@ describe("classifyRepoStatus", () => {
   });
 
   it("requires verification for work without a fresh passing Proof Bundle", () => {
-    for (const state of ["missing", "invalid", "failing", "stale"] as const) {
-      const dirty = classifyRepoStatus(
-        makeFacts({ git: { ...FEATURE_BRANCH, uncommittedFiles: 2 }, proof: { state, staleFile: "src/a.ts" } })
-      );
+    for (const state of ["missing", "invalid", "failing", "unfingerprinted", "stale"] as const) {
+      const dirty = classifyRepoStatus(makeFacts({ git: { ...FEATURE_BRANCH, uncommittedFiles: 2 }, proof: { state } }));
       expect(dirty.stage, state).toBe("needs-verify");
       expect(dirty.nextStep).toMatch(/pb-verify/);
       expect(dirty.thread.action).toBe("stay");
@@ -161,9 +160,14 @@ describe("classifyRepoStatus", () => {
     expect(committed.signals.some((s) => s.includes("2 ahead"))).toBe(true);
 
     const stale = classifyRepoStatus(
-      makeFacts({ git: { ...FEATURE_BRANCH, commitsAhead: 1 }, proof: { state: "stale", staleFile: "src/a.ts" } })
+      makeFacts({ git: { ...FEATURE_BRANCH, commitsAhead: 1 }, proof: { state: "stale" } })
     );
-    expect(stale.signals.some((s) => s.includes("src/a.ts"))).toBe(true);
+    expect(stale.signals.some((s) => /work tree has changed/i.test(s))).toBe(true);
+
+    const unfingerprinted = classifyRepoStatus(
+      makeFacts({ git: { ...FEATURE_BRANCH, commitsAhead: 1 }, proof: { state: "unfingerprinted" } })
+    );
+    expect(unfingerprinted.signals.some((s) => /fingerprint/i.test(s))).toBe(true);
 
     const onDefault = classifyRepoStatus(makeFacts({ git: { uncommittedFiles: 1 } }));
     expect(onDefault.stage).toBe("needs-verify");
@@ -321,6 +325,22 @@ describe("classifyRepoStatus", () => {
     expect(goneWithoutBase.stage).not.toBe("merged-cleanup");
   });
 
+  it("says so when the default branch and base cannot be determined instead of guessing", () => {
+    const unknown = classifyRepoStatus(makeFacts({ git: { branch: "feat/login", defaultBranch: null, baseRef: null } }));
+    expect(unknown.stage).toBe("ready-for-task");
+    expect(unknown.summary).toMatch(/default branch could not be determined/i);
+    expect(unknown.nextStep).toContain("--base");
+    expect(unknown.nextStep).not.toContain("feat/login");
+    expect(unknown.thread.action).toBe("stay");
+    expect(unknown.signals.some((s) => /default branch could not be determined/i.test(s))).toBe(true);
+
+    const withBase = classifyRepoStatus(
+      makeFacts({ git: { branch: "feat/login", defaultBranch: "trunk", baseRef: "trunk", commitsBehind: 1, tipOnBaseMainline: false } })
+    );
+    expect(withBase.stage).toBe("merged-cleanup");
+    expect(withBase.nextStep).toContain("`trunk`");
+  });
+
   it("treats a new branch cut from a stale base as unstarted, not merged", () => {
     const unstarted = classifyRepoStatus(
       makeFacts({ git: { branch: "feat/new", baseRef: "origin/main", commitsBehind: 3, tipOnBaseMainline: true } })
@@ -406,75 +426,56 @@ describe("readRepoFileFacts", () => {
 });
 
 describe("readProofFacts", () => {
-  it("reports missing, invalid, failing, stale, and passing proof bundles plus recorded grades", () => {
+  it("reports missing, invalid, failing, unfingerprinted, stale, and passing proof bundles", () => {
     const dir = makeTempDir();
-    fs.mkdirSync(path.join(dir, "src"));
-    const workFile = path.join(dir, "src", "a.ts");
-    fs.writeFileSync(workFile, "export const a = 1;\n");
+    const timestamp = "2026-12-10T10:00:00.000Z";
+    const fingerprint = "a".repeat(64);
+
+    expect(readProofFacts(dir, fingerprint)).toEqual({ state: "missing", grade: null });
+
+    const latestDir = writeProof(dir, { overallStatus: "FAIL", timestamp, fingerprint });
+    expect(readProofFacts(dir, fingerprint).state).toBe("failing");
+
+    writeProof(dir, { overallStatus: "PASS", checkStatus: "FAIL", timestamp, fingerprint });
+    expect(readProofFacts(dir, fingerprint).state).toBe("invalid");
+
+    fs.writeFileSync(path.join(latestDir, "proof.json"), "{ not json");
+    expect(readProofFacts(dir, fingerprint).state).toBe("invalid");
+
+    writeProof(dir, { overallStatus: "PASS", timestamp: "not a date", fingerprint });
+    expect(readProofFacts(dir, fingerprint).state).toBe("invalid");
+
+    writeProof(dir, { overallStatus: "PASS", timestamp });
+    expect(readProofFacts(dir, fingerprint)).toEqual({ state: "unfingerprinted", timestamp, grade: null });
+
+    writeProof(dir, { overallStatus: "PASS", timestamp, fingerprint });
+    expect(readProofFacts(dir, fingerprint)).toEqual({ state: "passing", timestamp, grade: null });
+    expect(readProofFacts(dir, "b".repeat(64))).toEqual({ state: "stale", timestamp, grade: null });
+    expect(readProofFacts(dir, null).state).toBe("stale");
+
+    fs.unlinkSync(path.join(latestDir, "proof.md"));
+    expect(readProofFacts(dir, fingerprint).state).toBe("missing");
+  });
+
+  it("only counts a grade written after the proof it sits beside", () => {
+    const dir = makeTempDir();
     const proofTime = new Date("2026-12-10T10:00:00.000Z");
     const before = new Date(proofTime.getTime() - 60_000);
     const after = new Date(proofTime.getTime() + 60_000);
-    fs.utimesSync(workFile, before, before);
-    fs.utimesSync(path.join(dir, "src"), before, before);
-
-    expect(readProofFacts(dir, dir, ["src/a.ts"])).toEqual({ state: "missing", grade: null });
-
-    const latestDir = writeProof(dir, { overallStatus: "FAIL", timestamp: proofTime.toISOString() });
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).state).toBe("failing");
-
-    writeProof(dir, { overallStatus: "PASS", checkStatus: "FAIL", timestamp: proofTime.toISOString() });
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).state).toBe("invalid");
-
-    fs.writeFileSync(path.join(latestDir, "proof.json"), "{ not json");
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).state).toBe("invalid");
-
-    writeProof(dir, { overallStatus: "PASS", timestamp: proofTime.toISOString() });
-    expect(readProofFacts(dir, dir, ["src/a.ts", "src/deleted.ts"])).toEqual({
-      state: "passing",
-      timestamp: proofTime.toISOString(),
-      grade: null,
-    });
-
-    fs.unlinkSync(path.join(latestDir, "proof.md"));
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).state).toBe("missing");
-    writeProof(dir, { overallStatus: "PASS", timestamp: proofTime.toISOString() });
-
-    fs.utimesSync(workFile, after, after);
-    expect(readProofFacts(dir, dir, ["src/a.ts"])).toEqual({
-      state: "stale",
-      timestamp: proofTime.toISOString(),
-      staleFile: "src/a.ts",
-      grade: null,
-    });
-    expect(readProofFacts(dir, dir, []).state).toBe("passing");
-    fs.utimesSync(workFile, before, before);
-
-    fs.utimesSync(path.join(dir, "src"), after, after);
-    expect(readProofFacts(dir, dir, ["src/a.ts", "src/gone/deleted.ts"])).toMatchObject({
-      state: "stale",
-      staleFile: "src/gone/deleted.ts",
-    });
-    fs.utimesSync(path.join(dir, "src"), before, before);
-    expect(readProofFacts(dir, dir, ["../outside/deleted.ts"]).state).toBe("passing");
-
-    fs.writeFileSync(path.join(latestDir, "extra.log"), "log\n");
-    fs.utimesSync(path.join(latestDir, "extra.log"), after, after);
-    expect(readProofFacts(dir, dir, ["src/a.ts", ".verify/artifacts/latest/extra.log"]).state).toBe("passing");
-
+    const fingerprint = "a".repeat(64);
+    const latestDir = writeProof(dir, { overallStatus: "PASS", timestamp: proofTime.toISOString(), fingerprint });
     const gradePath = path.join(latestDir, "grade.json");
-    fs.writeFileSync(gradePath, JSON.stringify({ verdict: "PASS", grader: "other/model" }));
-    fs.utimesSync(gradePath, after, after);
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).grade).toBe("PASS");
-    fs.utimesSync(gradePath, proofTime, proofTime);
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).grade).toBe("PASS");
-    fs.utimesSync(gradePath, before, before);
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).grade).toBeNull();
-    fs.utimesSync(gradePath, after, after);
-    fs.writeFileSync(path.join(latestDir, "grade.json"), JSON.stringify({ verdict: "CHANGES_REQUIRED" }));
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).grade).toBe("CHANGES_REQUIRED");
-    fs.writeFileSync(path.join(latestDir, "grade.json"), JSON.stringify({ verdict: "looks fine" }));
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).grade).toBeNull();
-    fs.writeFileSync(path.join(latestDir, "grade.json"), "not json");
-    expect(readProofFacts(dir, dir, ["src/a.ts"]).grade).toBeNull();
+    const gradeAt = (content: string, when: Date): string | null => {
+      fs.writeFileSync(gradePath, content);
+      fs.utimesSync(gradePath, when, when);
+      return readProofFacts(dir, fingerprint).grade;
+    };
+
+    expect(gradeAt(JSON.stringify({ verdict: "PASS", grader: "other/model" }), after)).toBe("PASS");
+    expect(gradeAt(JSON.stringify({ verdict: "PASS" }), proofTime)).toBeNull();
+    expect(gradeAt(JSON.stringify({ verdict: "PASS" }), before)).toBeNull();
+    expect(gradeAt(JSON.stringify({ verdict: "CHANGES_REQUIRED" }), after)).toBe("CHANGES_REQUIRED");
+    expect(gradeAt(JSON.stringify({ verdict: "looks fine" }), after)).toBeNull();
+    expect(gradeAt("not json", after)).toBeNull();
   });
 });

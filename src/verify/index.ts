@@ -1,4 +1,5 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -9,6 +10,7 @@ import {
   renderProofMarkdown,
   validateProofBundle,
 } from "../core/proof.js";
+import { isProofArtifactPath } from "../core/status.js";
 
 export interface ManagedProcessOptions {
   cwd: string;
@@ -336,8 +338,75 @@ function updateLatestSymlink(absBase: string, runId: string): void {
   }
 }
 
+const GIT_LIST_MAX_BUFFER = 512 * 1024 * 1024;
+const HASH_CHUNK_BYTES = 1024 * 1024;
+
+function hashFileContent(absPath: string): string {
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+  const fd = fs.openSync(absPath, "r");
+  try {
+    let bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null);
+    while (bytesRead > 0) {
+      hash.update(chunk.subarray(0, bytesRead));
+      bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+function describeWorkTreeEntry(absPath: string): string | null {
+  try {
+    const stat = fs.lstatSync(absPath);
+    if (stat.isSymbolicLink()) return `link:${fs.readlinkSync(absPath)}`;
+    if (stat.isFile()) return `file:${hashFileContent(absPath)}`;
+    return "other";
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Hash the path and content of every tracked or untracked, non-ignored file in the git work tree containing
+ * `dir`, leaving out Proof Bundle artifacts. Two calls return the same value exactly when no such file was
+ * edited, added, renamed, or deleted in between; committing, staging, and file timestamps do not affect it.
+ * Symlinks are recorded by target and submodule directories by presence only. Returns null outside a git
+ * work tree or when git is unavailable.
+ */
+export function computeWorkTreeFingerprint(dir: string): string | null {
+  const git = (cwd: string, gitArgs: string[]): string =>
+    execFileSync("git", gitArgs, {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: GIT_LIST_MAX_BUFFER,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+
+  let root: string;
+  let listed: string[];
+  try {
+    root = git(dir, ["rev-parse", "--show-toplevel"]).trim();
+    if (!root) return null;
+    listed = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).split("\0");
+  } catch {
+    return null;
+  }
+
+  const digest = createHash("sha256");
+  for (const rel of [...new Set(listed)].sort()) {
+    if (!rel || isProofArtifactPath(rel)) continue;
+    const entry = describeWorkTreeEntry(path.join(root, rel));
+    if (entry !== null) digest.update(`${rel}\0${entry}\n`);
+  }
+  return digest.digest("hex");
+}
+
 /**
  * Initialize a persisted proof run directory and update `<baseArtifactsDir>/latest` on finalize.
+ * `finalize` records the work tree's content fingerprint so `potetobuild status` can tell whether the
+ * files have changed since the proof was written.
  */
 export function createProofRun(
   baseArtifactsDir: string,
@@ -412,12 +481,14 @@ export function createProofRun(
     finalize(meta = {}) {
       const overallStatus =
         !checks.some((c) => c.status === "FAIL") && checks.some((c) => c.status === "PASS") ? "PASS" : "FAIL";
+      const workTreeFingerprint = computeWorkTreeFingerprint(absBase);
       const bundle: ProofBundle = {
         version: 1,
         runId,
         timestamp: new Date().toISOString(),
         repoName,
         overallStatus,
+        ...(workTreeFingerprint ? { workTreeFingerprint } : {}),
         ...(meta.doorsStatus ? { doorsStatus: meta.doorsStatus } : {}),
         ...(meta.doorsReasons && meta.doorsReasons.length > 0 ? { doorsReasons: meta.doorsReasons } : {}),
         ...(meta.flowDiagram !== undefined ? { flowDiagram: meta.flowDiagram } : {}),

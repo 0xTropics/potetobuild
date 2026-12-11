@@ -759,13 +759,13 @@ document.getElementById("clear-discount").addEventListener("click", () => {
     statusProofRun.finalize({ doorsStatus: "HUMAN_REVIEW_REQUIRED" });
     assert.equal(readStatus().stage, "needs-grade", "status must advance to needs-grade once a fresh proof passes");
 
-    const bannerStat = fs.statSync(bannerPath);
-    const editedLater = new Date(Date.now() + 60_000);
-    fs.utimesSync(bannerPath, editedLater, editedLater);
+    const verifiedBanner = fs.readFileSync(bannerPath, "utf8");
+    fs.writeFileSync(bannerPath, "export function Banner() { return <p>SAVE50</p>; }\n", "utf8");
     const staleStatus = readStatus();
     assert.equal(staleStatus.stage, "needs-verify", "status must fall back to needs-verify when a file changes after the proof");
-    assert.equal(staleStatus.facts.proof.staleFile, "src/components/Banner.tsx");
-    fs.utimesSync(bannerPath, bannerStat.atime, bannerStat.mtime);
+    assert.equal(staleStatus.facts.proof.state, "stale");
+    fs.writeFileSync(bannerPath, verifiedBanner, "utf8");
+    assert.equal(readStatus().stage, "needs-grade", "status must accept the proof again once the verified content is restored");
 
     fs.writeFileSync(
       path.join(statusProofRun.runDir, "grade.json"),
