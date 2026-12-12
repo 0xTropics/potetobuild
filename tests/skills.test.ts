@@ -6,7 +6,25 @@ import { runCli } from "../src/cli/index.js";
 import { installSkills, validateSkillMarkdown } from "../src/core/skills.js";
 
 const REPO_SKILLS_DIR = path.resolve(import.meta.dirname, "../skills");
-const ALL_SKILLS = ["pb-bootstrap", "pb-grade", "pb-guide", "pb-no-comments", "pb-ratchet", "pb-verify"];
+const ALL_SKILLS = [
+  "pb-bootstrap",
+  "pb-execute",
+  "pb-fix",
+  "pb-grade",
+  "pb-guide",
+  "pb-no-comments",
+  "pb-ratchet",
+  "pb-verify",
+];
+
+function readSkill(skill: string): string {
+  return fs.readFileSync(path.join(REPO_SKILLS_DIR, skill, "SKILL.md"), "utf8");
+}
+
+function whatsNextLines(content: string): string[] | undefined {
+  const footer = content.split(/^## What's next$/m)[1];
+  return footer?.split("\n").filter((line) => line.trim().length > 0);
+}
 
 const tempDirs: string[] = [];
 
@@ -133,6 +151,82 @@ Body
     expect(content).toContain("docs/PRD.md");
     expect(content).toMatch(/fresh thread/i);
     expect(content).toMatch(/ask before/i);
+    expect(content).toMatch(/`pb-execute` \(autonomous PRD execution\)/);
+    expect(content).toMatch(/`pb-fix` \(autonomous bug\/screenshot\/feature batches\)/);
+  });
+
+  it.each(["pb-execute", "pb-fix"])(
+    "%s keeps run state gitignored and gates every merge on full proof, a capped grade, and owner approval",
+    (skill) => {
+      const content = readSkill(skill);
+      expect(validateSkillMarkdown(`skills/${skill}/SKILL.md`, content)).toEqual([]);
+      expect(content).toMatch(new RegExp(`^name: ${skill}$`, "m"));
+
+      const footerLines = whatsNextLines(content);
+      expect(footerLines, `${skill} is missing a "## What's next" footer`).toBeDefined();
+      expect(footerLines?.length).toBeGreaterThanOrEqual(2);
+      expect(footerLines?.length).toBeLessThanOrEqual(4);
+
+      expect(content).toContain("potetobuild status --json");
+      expect(content).toMatch(/gitignored `\.verify\/artifacts\/[a-z-]+\.json`/);
+      expect(content).toContain("Never commit `.verify/artifacts/`");
+      expect(content).toMatch(/origin\/<default>/);
+      expect(content).toMatch(/never edit[^\n]*`main`\/`master`/i);
+      expect(content).toContain("--flow <id>");
+      expect(content).toContain("full unfiltered `pb-verify`");
+      expect(content).toMatch(/cross-model `pb-grade` \(2-round cap\)/);
+      expect(content).toContain("grade.json");
+      expect(content).toContain("pull_request_create");
+      expect(content).toMatch(/no `Co-Authored-By` or AI attribution/);
+      expect(content).toMatch(/never merge without the owner's approval/i);
+      expect(content).toMatch(/ALL clarifying questions in one/);
+      expect(content).toMatch(/never infer scope changes/i);
+    }
+  );
+
+  it("pb-execute resumes from a plan file, bootstraps first, and stops only for owner decisions", () => {
+    const content = readSkill("pb-execute");
+    expect(content).toContain("docs/PRD.md");
+    expect(content).toContain("orchestrator_capabilities");
+    expect(content).toContain(".verify/artifacts/orchestrator-plan.json");
+    for (const stage of ["empty-repo", "spec-only", "needs-bootstrap"]) {
+      expect(content, stage).toContain(`\`${stage}\``);
+    }
+    expect(content).toContain("`pb-bootstrap`");
+    expect(content).toContain("watch_pull_request");
+    expect(content).toMatch(/never use shell sleep loops/i);
+    expect(content).toContain("HUMAN_REVIEW_REQUIRED");
+    expect(content).toContain("one-way-door-approved");
+    expect(content).toMatch(/after 2 fix rounds/);
+  });
+
+  it("pb-fix checks runtime isolation, reproduces RED before fixing, and ratchets every fix", () => {
+    const content = readSkill("pb-fix");
+    expect(content).toContain(".verify/artifacts/fix-batch.json");
+    expect(content).toContain("`needs-bootstrap`");
+    expect(content).toContain("`pb-bootstrap`");
+    expect(content).toContain("assertSafeRuntimeEnv");
+    expect(content).toMatch(/never test against production/i);
+    expect(content).toMatch(/RED/);
+    expect(content).toMatch(/failing test or Playwright repro/);
+    expect(content).toMatch(/"before" screenshot/);
+    expect(content).toContain("`pb-ratchet`");
+    expect(content).toContain(".verify/feature-map.md");
+    expect(content.indexOf("RED first")).toBeLessThan(content.indexOf("`pb-ratchet`"));
+    expect(content).toMatch(/summary table/i);
+  });
+
+  it("pb-bootstrap and pb-verify document the production-isolation guard and --flow filtering", () => {
+    const bootstrap = readSkill("pb-bootstrap");
+    expect(bootstrap).toContain("assertSafeRuntimeEnv()");
+    expect(bootstrap).toContain("parseRuntimeArgs");
+    expect(bootstrap).toContain("selectRuntimeFlows");
+    expect(bootstrap).toContain("--list-flows");
+
+    const verify = readSkill("pb-verify");
+    expect(verify).toContain("--flow <id>");
+    expect(verify).toMatch(/full unfiltered `npm run verify:runtime`/);
+    expect(verify).toContain("`needs-verify`");
   });
 
   it("pb-grade dispatches the reviewer at medium reasoning effort unless the user asks for high", () => {
@@ -144,23 +238,22 @@ Body
     expect(content).toMatch(/unless the user explicitly asks for `high`/);
   });
 
-  it("installs all 6 skills and every skill passes validation with a short What's next footer", () => {
+  it("installs all 8 skills and every skill passes validation with a short What's next footer", () => {
     const homeDir = makeTempDir("pb-home-");
     const installed = installSkills({ sourceSkillsDir: REPO_SKILLS_DIR, homeDir, target: "all" });
     expect(installed.skills).toEqual(ALL_SKILLS);
-    expect(installed.actions.filter((a) => a.status === "linked")).toHaveLength(18);
+    expect(installed.actions.filter((a) => a.status === "linked")).toHaveLength(24);
     for (const skill of ALL_SKILLS) {
       expect(fs.lstatSync(path.join(homeDir, ".claude", "skills", skill)).isSymbolicLink()).toBe(true);
     }
 
     for (const skill of ALL_SKILLS.filter((name) => name !== "pb-guide")) {
-      const content = fs.readFileSync(path.join(REPO_SKILLS_DIR, skill, "SKILL.md"), "utf8");
+      const content = readSkill(skill);
       expect(validateSkillMarkdown(`skills/${skill}/SKILL.md`, content), skill).toEqual([]);
-      const footer = content.split(/^## What's next$/m)[1];
-      expect(footer, `${skill} is missing a "## What's next" footer`).toBeDefined();
-      const footerLines = (footer ?? "").split("\n").filter((line) => line.trim().length > 0);
-      expect(footerLines.length, skill).toBeGreaterThanOrEqual(2);
-      expect(footerLines.length, skill).toBeLessThanOrEqual(4);
+      const footerLines = whatsNextLines(content);
+      expect(footerLines, `${skill} is missing a "## What's next" footer`).toBeDefined();
+      expect(footerLines?.length, skill).toBeGreaterThanOrEqual(2);
+      expect(footerLines?.length, skill).toBeLessThanOrEqual(4);
     }
 
     const cliHome = makeTempDir("pb-home-cli-");

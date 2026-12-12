@@ -21,6 +21,7 @@ Read the repo state; do not guess it. This skill only explains and drafts. It do
 3. **State the single next step and where to do it:**
    - Give exactly one next step (from `nextStep`), not a menu.
    - Say whether to stay in the current thread or open a fresh thread and branch (from `thread`), and why.
+   - If the owner wants hands-off orchestration instead of manual next-step prompts, name the opt-in multi-thread skills for them to invoke: `pb-execute` (autonomous PRD execution) and `pb-fix` (autonomous bug/screenshot/feature batches).
 
 4. **Draft the prompt for the next thread:**
    - When the next step belongs in a fresh thread, write a copy-paste prompt tailored to this repo: the goal from `docs/PRD.md` (or the spec that exists), the branch to create, the skill to run (`pb-bootstrap`, `pb-verify`, `pb-grade`), and the acceptance checks from `.verify/feature-map.md`.
