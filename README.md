@@ -44,9 +44,9 @@ When set up in a repository, `potetobuild` adds concrete guardrails that run aut
 - **Quick single-flow runs that don't count as done (`--flow`):** While building, your agent can re-run just one flow (`npm run verify:runtime -- --flow checkout`). That proof is marked `PARTIAL RUN`, and the repo is not treated as verified until a full run passes.
 - **"Stop and ask me" safety pauses (`.verify/one-way-doors.yml` + GitHub workflow):** Watches for changes that are risky or hard to reverse — authentication, payments/billing, database changes, package lockfiles, or deploy workflows — and blocks merging on GitHub until a human explicitly adds the `one-way-door-approved` label.
 
-### The 8 on-demand agent commands
+### The 9 on-demand agent commands
 
-Instead of forcing heavy background prompts onto every small edit, `potetobuild` provides eight opt-in skills (`skills/`). They stay completely out of the way until you ask your agent to run one:
+Instead of forcing heavy background prompts onto every small edit, `potetobuild` provides nine opt-in skills (`skills/`). They stay completely out of the way until you ask your agent to run one:
 
 | Command | When you use it | What your agent does for you |
 | --- | --- | --- |
@@ -58,6 +58,7 @@ Instead of forcing heavy background prompts onto every small edit, `potetobuild`
 | `pb-guide` | Whenever you are unsure what to do next | Runs `potetobuild status`, explains in plain English where the repo stands, names the one next step, says whether to stay in this thread or open a fresh one, and drafts the prompt for that next thread |
 | `pb-execute` | To build a new project from a written spec (greenfield) | Asks all its questions upfront, splits the spec into small ordered PRs, builds each one in its own worktree with tests, a full `pb-verify`, and `pb-grade`, and stops only for your decisions, risky-file approvals, and merges |
 | `pb-fix` | To fix bugs or work through a task list on an existing project (brownfield) | Splits bug reports, screenshots, or task lists into items, reproduces each bug with a failing test first, fixes it at the root, locks it in with `pb-ratchet`, verifies and grades it, and gives you one summary table of PRs to approve |
+| `pb-upgrade` | When `potetobuild status` or `pb-fix` says the repo's potetobuild setup is out of date | Bumps `potetobuild` on its own branch, patches only the reported gaps (env guard, `--flow` support, Next.js `typegen`, CI guard) without overwriting your custom rules or flows, runs a full `pb-verify` and `pb-grade`, and opens one standalone PR for you to approve |
 
 Every skill except `pb-guide` ends with a short "What's next" note pointing at the following step, so you are never left guessing after a command finishes. `pb-execute` and `pb-fix` never merge or deploy without you.
 
@@ -69,7 +70,7 @@ If you prefer not to write boundary rules or test harnesses by hand, install the
 
 ### One-time machine setup
 
-Clone and build `potetobuild`, then install its 8 opt-in skills across Claude, Antigravity, and Cursor:
+Clone and build `potetobuild`, then install its 9 opt-in skills across Claude, Antigravity, and Cursor:
 
 ```bash
 git clone https://github.com/0xTropics/potetobuild.git
@@ -125,6 +126,8 @@ Do not run `pb-bootstrap` on a completely empty directory — wait until a minim
 
 ### Option B: Brownfield setup (existing project)
 
+#### 1. First time on an existing repo (`pb-bootstrap`)
+
 1. **Start from a clean branch:** pull your latest default branch and create a dedicated setup branch (for example `chore/potetobuild-bootstrap`).
 2. **Add `potetobuild` as a dev dependency:**
 
@@ -143,6 +146,26 @@ Your agent will inspect the existing codebase and handle setup cleanly without b
    - Wires `check:deadcode` if `knip` is installed, keeps `AGENTS.md` at `<= 120` lines (moving bulky docs under `docs/` if needed), and links `CLAUDE.md`.
    - Documents 3–5 real existing user flows in `.verify/feature-map.md` and builds an offline-isolated `.verify/runtime.mjs` that boots the app locally, verifies real behavior, and writes `.verify/artifacts/latest/proof.md`.
 4. **Review and merge the bootstrap PR:** read `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md`, open the PR on GitHub, add the `one-way-door-approved` label once checks pass, and merge.
+
+#### 2. Upgrading an older bootstrapped repo (`pb-upgrade`)
+
+`potetobuild status` reports an `upgradeWarning` when a bootstrapped repo is behind the installed CLI (an older `potetobuild` version, a `.verify/runtime.mjs` without the env guard or `--flow` support, a Next.js `typecheck` without `next typegen`, or a CI workflow without the pre-install guard). `pb-guide` and `pb-fix` surface the same warning, and also flag repos too old to have `status` at all (pre-`v0.3.0`). Open a fresh thread and tell your agent:
+
+> Run `pb-upgrade` on this repo.
+
+The upgrade lands in its own standalone PR (for example `chore/potetobuild-upgrade-v0.5.0`), patches only the reported gaps without touching your custom boundary rules, one-way doors, or feature-map flows, and needs the `one-way-door-approved` label because it changes `package.json`, the lockfile, and usually `.verify/runtime.mjs` or CI. Start other work from the default branch after it merges.
+
+#### 3. Day-to-day bugs, screenshots, or task batches (`pb-fix`)
+
+For a single bug, paste the description, error, or screenshot:
+
+> Run `pb-fix` on this bug/screenshot: <describe the bug or attach the screenshot>
+
+For a batch from a client, fill in [`templates/FIX-REQUEST.md`](templates/FIX-REQUEST.md) (one entry per bug or small feature) and say:
+
+> Run `pb-fix` on the items in this fix request: <paste the filled-in FIX-REQUEST.md>
+
+`pb-fix` checks readiness and upgrade gaps first, reproduces each bug RED (failing test or Playwright repro) before fixing, asks all its clarifying questions in one batch, fans independent items out to parallel worktrees only where files do not overlap, runs `pb-ratchet` plus a full `pb-verify` and `pb-grade` for each PR, and ends with one review table (PR, proof verdict, grade, one-way-door flag, CI status). It never merges or deploys without you.
 
 ### Day-to-day feature loop (greenfield and brownfield)
 
@@ -180,12 +203,13 @@ To be clear about current boundaries and scope:
   - Enforced module boundaries, raw-timer/hook footgun rules, excuse-comment elimination, optional `knip` dead-code detection (`verify:static`), a `<= 120`-line `AGENTS.md` cap, user-perspective Feature Maps, human-first Visual Proof Bundles (plain-English merge verdict, flagged door reasons, inline screenshots, and optional user-flow diagrams), and the `pb-ratchet` loop — directly implementing Layers 1–4 of poteto's talk.
   - Added guardrails for solo or less-technical owners: one-way-door PR checks (with `one-way-door-approved` gating in GitHub Actions) and fresh cross-model grading (`pb-grade`).
   - Outer-loop orchestration that keeps the owner in charge: `pb-execute` builds a greenfield PRD as ordered, verified PR slices in isolated worktrees, and `pb-fix` turns brownfield bug reports, screenshots, and task lists into reproduced, ratcheted, verified PRs. Both require a full unfiltered `pb-verify` and a `pb-grade` per PR and never merge without the owner.
-  - Runtime isolation and partial-proof gating: `assertSafeRuntimeEnv` stops `.verify/runtime.mjs` before it touches live payment keys or hosted databases, and `--flow` runs are recorded as `partial` so `status` stays at `needs-verify` until a full run passes. potetobuild's own `verify:runtime` runs 10 red-to-green proofs, including both of these.
-- **What is not built in `v0.4.x`:**
+  - Runtime isolation and partial-proof gating: `assertSafeRuntimeEnv` stops `.verify/runtime.mjs` before it touches live payment keys or hosted databases, and `--flow` runs are recorded as `partial` so `status` stays at `needs-verify` until a full run passes. potetobuild's own `verify:runtime` runs 11 red-to-green proofs, including both of these.
+  - Upgrade gap detection for older setups (`v0.5.0`): `status` compares a bootstrapped repo with the installed CLI and reports the gaps in `facts.upgrade` plus an `upgradeWarning`, without changing the stage. The `pb-upgrade` skill closes those gaps on a standalone PR, and `pb-guide`, `pb-fix`, and `pb-execute` recommend it before new work starts.
+- **What is not built in `v0.5.x`:**
   - **Formal verification & UI fuzzing:** poteto's talk mentions experimenting with TLA+, Lean, and Bombadil UI property fuzzing; these stay out of scope, and `potetobuild` focuses on deterministic lint, dead-code, boundary, test, and scripted runtime checks.
   - **Autonomous merging & CI runtime uploads:** `pb-execute` and `pb-fix` open PRs, but merging and deploying always wait for the owner, and nothing auto-fuzzes releases. The starter CI workflow runs one-way-door classification and `verify:static` (not `verify:runtime` or screenshot uploads).
   - **Dedicated interactive `state-chart` skill & skill eval harness:** `proof.md` can render a Mermaid `flowDiagram`, while a standalone `state-chart` skill and automated skill-eval harness are not included yet.
-  - **Stack & harness assumptions:** built around TypeScript/JavaScript + npm + ESLint 9 flat config. All CLI checks and five skills (`pb-bootstrap`, `pb-verify`, `pb-ratchet`, `pb-no-comments`, `pb-guide`) work across any harness, while `pb-grade` currently dispatches T3 Code's `delegate_task` tool and `pb-execute` / `pb-fix` rely on T3 Code's worktree-thread, delegate, and pull-request tools.
+  - **Stack & harness assumptions:** built around TypeScript/JavaScript + npm + ESLint 9 flat config. All CLI checks and five skills (`pb-bootstrap`, `pb-verify`, `pb-ratchet`, `pb-no-comments`, `pb-guide`) work across any harness, while `pb-grade` currently dispatches T3 Code's `delegate_task` tool, `pb-execute` / `pb-fix` rely on T3 Code's worktree-thread, delegate, and pull-request tools, and `pb-upgrade` uses `pb-grade` and T3 Code's pull-request tools.
 
 ---
 
@@ -266,7 +290,7 @@ To be clear about current boundaries and scope:
 #### 6. Dead-Code Integration (`knip`) & Skill Installer (`src/cli/index.ts`, `src/core/skills.ts`)
 - **`knip` detection in `potetobuild init`**: when `knip` is listed in `dependencies`/`devDependencies` and neither `check:deadcode` nor `knip` exists in `scripts`, `init` adds `"check:deadcode": "knip"` and wires it into `verify:static` (or reuses an existing `knip` / `check:deadcode` script). Otherwise it leaves `verify:static` unbroken and emits an optional `knip` install note. `potetobuild` itself enables `knip` via `knip.json` and `npm run check:deadcode`.
 - **Next.js `typecheck` hygiene in `potetobuild init`**: on the `nextjs` stack, a missing or plain `tsc --noEmit` `typecheck` (or `type-check`) script becomes `next typegen && tsc --noEmit`, so a fresh CI checkout regenerates the gitignored `next-env.d.ts` before `tsc` runs and static asset imports (`@assets/...`) still typecheck. Any other custom script is left untouched and `init` prints a note suggesting the `next typegen &&` prefix; `next typegen` needs Next.js 15.5+, so repos whose `next` range starts below 15.5 (for example `15.2.3` or `>=14 <15`) keep their script and only get a note.
-- **`installSkills`**: validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`. With all 8 skills, `--target all` creates 24 symlinks.
+- **`installSkills`**: validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`. With all 9 skills, `--target all` creates 27 symlinks.
 
 #### 7. Workflow Stage Report (`potetobuild status`, `src/core/status.ts`)
 - `potetobuild status [dir] [--base <ref>] [--json]` reads git and file state (no network, no writes) for the repository that contains `dir` (so it also works from a subdirectory) and reports exactly one stage, the signals it observed, one next step, and whether to stay in the current thread or open a fresh one:
@@ -287,6 +311,7 @@ To be clear about current boundaries and scope:
 - **Grade record**: `pb-grade` writes `grade.json` next to the proof it reviewed. A grade only counts when the file's modification time is later than the proof's `timestamp`, so a grade for an older proof never carries over to a new one, even when a run directory is reused.
 - **Merged cleanup** is only reported when deleting the branch would lose nothing: the branch has no commits of its own and either its upstream branch is gone or the base reached it through a merge commit, or it has commits that changed at least one file and every file they changed is identical in the base (a squash or rebase merge). A branch with a deleted upstream whose commits are not in the base (a closed, unmerged PR) stays in the normal flow with a "do not delete" signal, and a new branch cut from a stale base is `ready-for-task`.
 - **One-way doors**: changed files are evaluated against `.verify/one-way-doors.yml`; on `HUMAN_REVIEW_REQUIRED`, the report adds a warning that the PR needs the `one-way-door-approved` label. If that config is missing or cannot be parsed, the report warns that one-way doors were not checked instead of staying silent. `status` always exits `0` unless it hits an error (exit `1`).
+- **Upgrade gaps** (`src/core/upgrade.ts`): in a bootstrapped repo, `readUpgradeFacts` compares the repo with the running CLI and lists gaps by id: `potetobuild-version` (installed version, or the version in the `package.json` spec or git tag, is older), `runtime-env-guard` and `runtime-flow-filter` (`.verify/runtime.mjs` lacks `assertSafeRuntimeEnv` or `parseRuntimeArgs`/`selectRuntimeFlows`), `nextjs-typegen` (Next.js 15.5+ `typecheck` without `next typegen`), and `ci-pre-install-guard`. `status --json` returns them in `facts.upgrade` (`needsUpgrade`, `gaps`), and the report adds an `Upgrade check` signal and an `upgradeWarning` recommending `pb-upgrade` on a standalone PR. Gaps never change the stage or the next step. The potetobuild repository itself and unbootstrapped repos report no gaps.
 - **Default branch**: the branch `--base` names, else `origin/HEAD`, then `main`/`master`. When none of those exist (for example a `trunk` repository with no `origin/HEAD`), `status` does not assume the current branch is the default: it says the default branch could not be determined and asks for `--base <default-branch>` (or `git remote set-head origin -a` once).
 
 ---
@@ -315,4 +340,4 @@ Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED
 npm run verify
 ```
 
-This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries` with `--strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app and executes 10 red-to-green proofs (including headless Chromium checks, the runtime env guard, and `--flow` partial-proof gating against a temp git repo) and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md` (`.verify/artifacts/` is gitignored).
+This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries` with `--strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app and executes 11 red-to-green proofs (including headless Chromium checks, the runtime env guard, `--flow` partial-proof gating, and upgrade gap detection against temp git repos) and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md` (`.verify/artifacts/` is gitignored).

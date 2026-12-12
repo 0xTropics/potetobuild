@@ -262,7 +262,8 @@ Body
 
     expect(content).toContain("npm install -D github:0xTropics/potetobuild#<tag>");
     expect(content).toContain("potetobuild init --dry-run");
-    expect(content).toContain("upgradeGaps");
+    expect(content).toContain("`facts.upgrade.gaps`");
+    expect(content).toMatch(/no `facts\.upgrade`[^\n]*`potetobuild` version in `package\.json`/);
     expect(content).toMatch(/without overwriting/i);
     expect(content).toMatch(/never run `init --force`/i);
 
@@ -302,6 +303,8 @@ Body
     expect(fix).toMatch(/skip the upgrade and go straight to the fix/);
     expect(fix).toMatch(/never silently mix a `potetobuild` upgrade into a bug-fix or feature PR/i);
     expect(fix.indexOf("`pb-upgrade`")).toBeLessThan(fix.indexOf("**Triage and locate:**"));
+    expect(fix).toMatch(/skips upgrading a pre-`v0\.4\.0` repo, inspect `\.verify\/runtime\.mjs` manually/);
+    expect(fix).toMatch(/full unfiltered `npm run verify:runtime` \(no `--flow`/);
 
     const execute = readSkill("pb-execute");
     expect(execute).toMatch(/unknown command \(pre-`v0\.3\.0`\)/);

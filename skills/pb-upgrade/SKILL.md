@@ -22,7 +22,8 @@ An upgrade changes dependencies, the runtime script, and CI, so it ships alone, 
 
 3. **Bump the dependency and audit gaps:**
    - Install the target tag: `npm install -D github:0xTropics/potetobuild#<tag>`.
-   - Run the newly installed `npx potetobuild status --json` and read `upgradeGaps`.
+   - Run the newly installed `npx potetobuild status --json` and read `facts.upgrade.gaps` (each gap has an `id` and `message`).
+   - If that `status --json` output has no `facts.upgrade` (an older local install still resolves), read the `potetobuild` version in `package.json` and `node_modules/potetobuild/package.json` directly and confirm the bump landed before patching.
    - Run `npx potetobuild init --dry-run` to see template differences without overwriting files. Never run `init --force` here.
 
 4. **Apply surgical patches (preserve custom config):**

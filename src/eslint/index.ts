@@ -20,7 +20,7 @@ export interface PotetoBuildEslintOptions {
 export const potetobuildPlugin: ESLint.Plugin = {
   meta: {
     name: "potetobuild",
-    version: "0.4.0",
+    version: "0.5.0",
   },
   rules: {
     "no-cross-boundary-imports": noCrossBoundaryImportsRule,
