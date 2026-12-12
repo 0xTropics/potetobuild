@@ -25,6 +25,7 @@ The builder never grades its own work. Agents skew positive when judging code an
 
 3. **Resolve findings cleanly (2-round cap):**
    - Wait for the completion notification (do not poll `task_status`).
+   - The reviewer is read-only and never writes files. Once it finishes, the calling (builder) agent writes `.verify/artifacts/latest/grade.json` with the reviewer's verdict (see What's next); a `PASS` advances `potetobuild status` to `ready-for-pr`.
    - **Cap at 2 rounds max** (1 initial full-diff review + at most 1 re-check; never loop into Round 3+).
    - If Round 1 returns `CHANGES_REQUIRED`, fix real findings at root cause, re-run `pb-verify`, and dispatch at most one brand-new `delegate_task` (never reuse/message the old reviewer thread) when substantial changes were made.
    - **Scope Round 2 strictly to the fix commit diff and confirming Round 1's findings are resolved** — instruct the Round 2 reviewer not to re-audit the entire repo from scratch hunting for new hypothetical edge cases.

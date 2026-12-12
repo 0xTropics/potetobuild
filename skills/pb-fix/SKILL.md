@@ -36,7 +36,7 @@ Every item is reproduced before it is fixed and proven after. Nothing merges or 
    - **Fix:** make a surgical root-cause change. No workaround comments and no unrelated cleanup.
    - **Ratchet:** run `pb-ratchet` to lock in a permanent check and sweep other copies of the same mistake.
    - **Verify:** if the flow was uncovered, add it to `.verify/feature-map.md` and `.verify/runtime.mjs`. Iterate with `npm run verify:runtime -- --flow <id>`, then finish with a full unfiltered `pb-verify` that records before/after screenshots.
-   - **Grade:** run a fresh cross-model `pb-grade` (2-round cap) and write `grade.json` beside the proof.
+   - **Grade:** run a fresh cross-model `pb-grade` (2-round cap). The reviewer is read-only, so once it finishes the calling (builder) agent writes `.verify/artifacts/latest/grade.json` with its verdict; a `PASS` advances `status` to `ready-for-pr`.
 
 6. **Report one consolidated PR review:**
    - Open the PR(s) with `pull_request_create` (plain message, no `Co-Authored-By` or AI attribution).

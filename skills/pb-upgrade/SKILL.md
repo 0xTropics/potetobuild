@@ -28,7 +28,7 @@ An upgrade changes dependencies, the runtime script, and CI, so it ships alone, 
 
 4. **Apply surgical patches (preserve custom config):**
    - Close ONLY the reported gaps:
-     - `.verify/runtime.mjs`: call `assertSafeRuntimeEnv()` before anything starts, and wire `parseRuntimeArgs` / `selectRuntimeFlows` so `--flow <id>` and `--list-flows` work and a filtered run passes `filteredFlows` to `finalize(...)`.
+     - `.verify/runtime.mjs`: call `assertSafeRuntimeEnv()`, `parseRuntimeArgs()`, and `selectRuntimeFlows()`, and exit for `--list-flows`, all ABOVE `createProofRun()`, so a guard failure, a bad `--flow <id>`, or `--list-flows` writes 0 artifacts; a filtered run passes `filteredFlows` to `finalize(...)`. Pass the repo's own DB and backend URL keys as `assertSafeRuntimeEnv(process.env, { dbUrlKeys, backendUrlKeys })` (for example `["ANALYTICS_DB"]` and `["MY_API_URL"]`). The guard inspects `process.env` only: if the checkout has production `.env*` files that the app or framework loads on its own, also set offline overrides for those keys in the spawned process env, or stop the run while a production `.env*` file is present.
      - `package.json`: on Next.js 15.5+, prefix the `typecheck` script with `next typegen &&` if it is missing.
      - `.github/workflows/potetobuild-ci.yml`: add the pre-install door guard step if it is missing.
    - Preserve every existing boundary rule, one-way-door rule, `.verify/feature-map.md` flow, allowlisted timer, and runtime check. Edit files in place; never replace them with a template.
@@ -36,11 +36,11 @@ An upgrade changes dependencies, the runtime script, and CI, so it ships alone, 
 
 5. **Verify, grade, and open the PR:**
    - Run a full unfiltered `pb-verify`. Every flow that passed before the upgrade must still pass.
-   - Run a fresh cross-model `pb-grade` (2-round cap) and write `grade.json` beside the proof.
+   - Run a fresh cross-model `pb-grade` (2-round cap). The reviewer is read-only, so once it finishes the calling (builder) agent writes `.verify/artifacts/latest/grade.json` with its verdict; a `PASS` advances `status` to `ready-for-pr`.
    - Open a standalone PR with `pull_request_create` (plain message, no `Co-Authored-By` or AI attribution). Never merge without the owner's approval.
    - Clearly flag in the PR that it touches one-way doors (`package.json`, lockfile, `.verify/runtime.mjs`, and/or CI) and needs the `one-way-door-approved` label.
 
 ## What's next
 - The owner reviews the upgrade PR, adds the `one-way-door-approved` label, and approves the merge.
-- After it merges, remove the upgrade branch or worktree and pull the default branch.
+- After it merges, remove the upgrade branch or worktree and pull the default branch. To sync a live-running production checkout, use `npm install --no-audit --no-fund` instead of `npm ci`, which deletes `node_modules` under the running app first.
 - Then start the waiting bug fix or feature in a fresh thread (`pb-fix` or `pb-execute`). Run `pb-guide` to confirm no upgrade gaps remain.

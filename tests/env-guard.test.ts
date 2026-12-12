@@ -59,6 +59,10 @@ describe("checkRuntimeEnv", () => {
     expect(violationKeys({ CONVEX_URL: "https://happy-otter-123.convex.cloud" })).toEqual(["CONVEX_URL"]);
     expect(violationKeys({ SUPABASE_URL: "https://api.example.com" })).toEqual(["SUPABASE_URL"]);
     expect(violationKeys({ SUPABASE_URL: "http://127.0.0.1:54321" })).toEqual([]);
+    expect(violationKeys({ EXPO_PUBLIC_SUPABASE_URL: "https://api.example.com" })).toEqual([
+      "EXPO_PUBLIC_SUPABASE_URL",
+    ]);
+    expect(violationKeys({ EXPO_PUBLIC_SUPABASE_URL: "http://127.0.0.1:54321" })).toEqual([]);
     expect(violationKeys({ TURSO_DATABASE_URL: "file:local.db" })).toEqual([]);
     expect(violationKeys({ SUPABASE_URL: "https://staging.example.com" }, { allowedHosts: ["staging.example.com"] })).toEqual(
       []

@@ -979,7 +979,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
     assert.match(legacyStatus.upgradeWarning, /pb-upgrade/);
 
     const upgradePkg = JSON.parse(fs.readFileSync(upgradePkgPath, "utf8"));
-    upgradePkg.devDependencies.potetobuild = "github:0xTropics/potetobuild#v0.5.0";
+    upgradePkg.devDependencies.potetobuild = "github:0xTropics/potetobuild#v0.5.1";
     fs.writeFileSync(upgradePkgPath, JSON.stringify(upgradePkg), "utf8");
     const patchedRuntime = legacyRuntime
       .replace(
@@ -998,7 +998,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
     assert.notEqual(patchedRuntime, legacyRuntime, "the upgrade patch must change .verify/runtime.mjs");
     fs.writeFileSync(upgradeRuntimePath, patchedRuntime, "utf8");
     upgradeGit("add", "-A");
-    upgradeGit("commit", "-m", "upgrade potetobuild to v0.5.0");
+    upgradeGit("commit", "-m", "upgrade potetobuild to v0.5.1");
 
     const upgradedStatus = readUpgradeStatus();
     assert.equal(upgradedStatus.stage, "ready-for-task", "the stage must stay ready-for-task after the upgrade");
@@ -1015,7 +1015,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
       redObserved:
         "a repo pinned to #v0.2.0 with a runtime.mjs lacking the env guard and --flow support reported needsUpgrade with potetobuild-version, runtime-env-guard, and runtime-flow-filter gaps and an upgradeWarning, while staying at ready-for-task",
       greenObserved:
-        "after bumping to #v0.5.0 and wiring assertSafeRuntimeEnv, parseRuntimeArgs, and selectRuntimeFlows, status reported needsUpgrade false, no gaps, and upgradeWarning null at ready-for-task",
+        "after bumping to #v0.5.1 and wiring assertSafeRuntimeEnv, parseRuntimeArgs, and selectRuntimeFlows, status reported needsUpgrade false, no gaps, and upgradeWarning null at ready-for-task",
     });
 
     const { doorsStatus: repoDoorsStatus, doorsReasons: repoDoorsReasons } = getRepoDoorInfo();
