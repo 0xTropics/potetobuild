@@ -14,6 +14,7 @@ interface StatusJson {
   nextStep: string;
   thread: { action: "stay" | "fresh"; detail: string };
   doorWarning: string | null;
+  upgradeWarning: string | null;
   facts: {
     git: {
       isGitRepo: boolean;
@@ -28,6 +29,12 @@ interface StatusJson {
     };
     proof: { state: string; grade: string | null };
     doors: { classification: string } | null;
+    upgrade?: {
+      currentCliVersion: string | null;
+      repoDependencySpec: string | null;
+      needsUpgrade: boolean;
+      gaps: { id: string; message: string }[];
+    } | null;
   };
 }
 
@@ -480,5 +487,51 @@ describe("potetobuild status", () => {
     fs.rmSync(doorsPath);
     const missing = statusJson(repo);
     expect(missing.doorWarning).toMatch(/missing/i);
+  });
+
+  it("warns that an older v0.2.0 bootstrap needs pb-upgrade without changing the stage", () => {
+    const cliVersion = (JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as { version: string }).version;
+    const repo = initBootstrappedRepo("pb-status-upgrade-");
+    const fresh = statusJson(repo);
+    expect(fresh.stage).toBe("ready-for-task");
+    expect(fresh.upgradeWarning).toBeNull();
+    expect(fresh.facts.upgrade?.needsUpgrade).toBe(false);
+
+    fs.writeFileSync(
+      path.join(repo, "package.json"),
+      JSON.stringify({ name: "demo", scripts: {}, devDependencies: { potetobuild: "github:0xTropics/potetobuild#v0.2.0" } })
+    );
+    fs.writeFileSync(
+      path.join(repo, ".verify", "runtime.mjs"),
+      'import { createProofRun } from "potetobuild/verify";\nconst run = createProofRun(".verify/artifacts", "demo");\nrun.finalize();\n'
+    );
+    fs.writeFileSync(
+      path.join(repo, ".github", "workflows", "potetobuild-ci.yml"),
+      "jobs:\n  verify:\n    steps:\n      - run: npm ci\n      - run: npx potetobuild check-doors\n"
+    );
+    git(repo, "add", "-A");
+    git(repo, "commit", "-m", "simulate v0.2.0 bootstrap");
+
+    const old = statusJson(repo);
+    expect(old.stage).toBe("ready-for-task");
+    expect(old.nextStep).toBe(fresh.nextStep);
+    expect(old.facts.upgrade).toMatchObject({
+      currentCliVersion: cliVersion,
+      repoDependencySpec: "github:0xTropics/potetobuild#v0.2.0",
+      needsUpgrade: true,
+    });
+    expect(old.facts.upgrade?.gaps.map((g) => g.id)).toEqual([
+      "potetobuild-version",
+      "runtime-env-guard",
+      "runtime-flow-filter",
+      "ci-pre-install-guard",
+    ]);
+    expect(old.upgradeWarning).toMatch(/pb-upgrade/);
+    expect(old.signals.some((s) => s.startsWith("Upgrade check:"))).toBe(true);
+
+    const text = runCliCaptured(["status", repo]);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toMatch(/^Stage: ready-for-task/m);
+    expect(text.stdout).toMatch(/^Upgrade warning: .*pb-upgrade/m);
   });
 });

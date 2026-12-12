@@ -8,3 +8,4 @@ export * from "./core/proof.js";
 export * from "./core/repo-check.js";
 export * from "./core/skills.js";
 export * from "./core/status.js";
+export * from "./core/upgrade.js";

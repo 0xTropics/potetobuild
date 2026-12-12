@@ -405,6 +405,55 @@ describe("classifyRepoStatus", () => {
     expect(clean).toMatch(/^Thread: open a fresh thread/m);
     expect(clean).not.toMatch(/^Warning:/m);
   });
+
+  it("warns about upgrade gaps in a bootstrapped repo without changing the stage or next step", () => {
+    const upgrade = {
+      currentCliVersion: "0.4.0",
+      repoDependencySpec: "github:0xTropics/potetobuild#v0.2.0",
+      installedVersion: null,
+      needsUpgrade: true,
+      gaps: [
+        { id: "potetobuild-version" as const, message: "potetobuild 0.2.0 is older than this CLI (v0.4.0)." },
+        { id: "runtime-env-guard" as const, message: "`.verify/runtime.mjs` does not call `assertSafeRuntimeEnv()`." },
+      ],
+    };
+    const base = classifyRepoStatus(makeFacts({}));
+    const withUpgrade = classifyRepoStatus({ ...makeFacts({}), upgrade });
+    expect(withUpgrade.stage).toBe(base.stage);
+    expect(withUpgrade.nextStep).toBe(base.nextStep);
+    expect(withUpgrade.thread).toEqual(base.thread);
+    expect(base.upgradeWarning).toBeNull();
+    expect(withUpgrade.upgradeWarning).toContain("potetobuild-version");
+    expect(withUpgrade.upgradeWarning).toContain("runtime-env-guard");
+    expect(withUpgrade.upgradeWarning).toMatch(/pb-upgrade/);
+    expect(withUpgrade.upgradeWarning).toMatch(/standalone PR/);
+    expect(withUpgrade.signals.filter((s) => s.startsWith("Upgrade check:"))).toHaveLength(1);
+    expect(withUpgrade.signals.some((s) => s.includes("2 gaps"))).toBe(true);
+
+    const text = renderRepoStatusText(withUpgrade);
+    expect(text).toMatch(/^Upgrade warning: .*pb-upgrade/m);
+    expect(text).not.toMatch(/^Warning:/m);
+    expect(renderRepoStatusText(base)).not.toMatch(/Upgrade warning:/);
+
+    const verifyStage = classifyRepoStatus({
+      ...makeFacts({ git: { ...FEATURE_BRANCH, commitsAhead: 1 } }),
+      upgrade,
+    });
+    expect(verifyStage.stage).toBe("needs-verify");
+    expect(verifyStage.upgradeWarning).not.toBeNull();
+
+    const unbootstrapped = classifyRepoStatus({
+      ...makeFacts({ files: { hasVerifyDir: false } }),
+      upgrade,
+    });
+    expect(unbootstrapped.stage).toBe("needs-bootstrap");
+    expect(unbootstrapped.upgradeWarning).toBeNull();
+    expect(unbootstrapped.signals.some((s) => s.startsWith("Upgrade check:"))).toBe(false);
+
+    const upToDate = classifyRepoStatus({ ...makeFacts({}), upgrade: { ...upgrade, needsUpgrade: false, gaps: [] } });
+    expect(upToDate.upgradeWarning).toBeNull();
+    expect(upToDate.signals.some((s) => s.startsWith("Upgrade check:"))).toBe(false);
+  });
 });
 
 describe("readRepoFileFacts", () => {
