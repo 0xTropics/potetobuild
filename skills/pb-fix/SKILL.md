@@ -12,6 +12,8 @@ Every item is reproduced before it is fixed and proven after. Nothing merges or 
 
 1. **Check readiness and isolation:**
    - Run `npx potetobuild status --json`. If the stage is `needs-bootstrap`, warn the owner and offer `pb-bootstrap` first rather than shipping unverified changes.
+   - Older setups: if `status` fails as an unknown command (pre-`v0.3.0`) or reports `upgradeWarning` / `facts.upgrade.needsUpgrade`, surface the current `potetobuild` version and the gaps upfront. Ask the owner whether to run `pb-upgrade` in its own quick PR first (recommended) or skip the upgrade and go straight to the fix. Never silently mix a `potetobuild` upgrade into a bug-fix or feature PR.
+   - If the owner skips upgrading a pre-`v0.4.0` repo, inspect `.verify/runtime.mjs` manually for local DB/env isolation (no live keys, no hosted backends), and verify with a full unfiltered `npm run verify:runtime` (no `--flow`, which older harnesses do not support).
    - Confirm the runtime is local/test only: `.verify/runtime.mjs` calls `assertSafeRuntimeEnv()` and points at a fixture or local DB.
    - Never test against production client databases, live Stripe keys, or hosted MCPs without first confirming the project matches this repo.
 

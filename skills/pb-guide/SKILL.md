@@ -17,6 +17,7 @@ Read the repo state; do not guess it. This skill only explains and drafts. It do
 2. **Explain where the repo stands in plain English:**
    - Name the stage (`empty-repo`, `spec-only`, `needs-bootstrap`, `ready-for-task`, `needs-verify`, `needs-grade`, `ready-for-pr`, or `merged-cleanup`) and the 2-4 signals that put it there. Explain any term the owner may not know in one line.
    - If `doorWarning` is set (`HUMAN_REVIEW_REQUIRED`), lead with it: which files are flagged, and that a human must review them and add the `one-way-door-approved` PR label before merge.
+   - If `upgradeWarning` is set (or `status` fails as an unknown command on a repo that has `.verify/`, meaning a pre-`v0.3.0` install), name the missing upgrade pieces and recommend running `pb-upgrade` as its own quick PR before starting the next task.
 
 3. **State the single next step and where to do it:**
    - Give exactly one next step (from `nextStep`), not a menu.

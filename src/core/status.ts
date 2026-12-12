@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { DoorEvaluationResult } from "./doors.js";
 import { validateProofBundle } from "./proof.js";
+import type { UpgradeFacts } from "./upgrade.js";
 
 export type RepoStage =
   | "empty-repo"
@@ -50,6 +51,7 @@ export interface RepoStatusFacts {
   proof: ProofFacts;
   doors: DoorEvaluationResult | null;
   doorsError: string | null;
+  upgrade?: UpgradeFacts | null;
 }
 
 export interface ThreadAdvice {
@@ -64,6 +66,7 @@ export interface RepoStatus {
   nextStep: string;
   thread: ThreadAdvice;
   doorWarning: string | null;
+  upgradeWarning: string | null;
   facts: RepoStatusFacts;
 }
 
@@ -275,8 +278,19 @@ function describeDoors(
   };
 }
 
-function classifyUnbootstrapped(files: RepoFileFacts, git: RepoGitFacts): Omit<RepoStatus, "signals" | "doorWarning" | "facts"> {
-  const needsBootstrap: Omit<RepoStatus, "signals" | "doorWarning" | "facts"> = {
+function describeUpgrade(upgrade: UpgradeFacts | null | undefined): { signals: string[]; warning: string | null } {
+  if (!upgrade?.needsUpgrade || upgrade.gaps.length === 0) return { signals: [], warning: null };
+  const ids = upgrade.gaps.map((gap) => `\`${gap.id}\``).join(", ");
+  return {
+    signals: [`Upgrade check: ${plural(upgrade.gaps.length, "gap")} behind this potetobuild CLI (${ids}).`],
+    warning: `This repo's potetobuild setup is behind this CLI (${plural(upgrade.gaps.length, "gap")}: ${ids}). Run \`pb-upgrade\` on a standalone PR before starting new fixes or features.`,
+  };
+}
+
+type CoreStatus = Omit<RepoStatus, "signals" | "doorWarning" | "upgradeWarning" | "facts">;
+
+function classifyUnbootstrapped(files: RepoFileFacts, git: RepoGitFacts): CoreStatus {
+  const needsBootstrap: CoreStatus = {
     stage: "needs-bootstrap",
     summary: "The project has code but no potetobuild verification environment yet.",
     nextStep: "Run `pb-bootstrap` on a new branch (for example `chore/potetobuild-bootstrap`).",
@@ -300,7 +314,7 @@ function classifyUnbootstrapped(files: RepoFileFacts, git: RepoGitFacts): Omit<R
   };
 }
 
-function classifyBootstrapped(facts: RepoStatusFacts): Omit<RepoStatus, "signals" | "doorWarning" | "facts"> {
+function classifyBootstrapped(facts: RepoStatusFacts): CoreStatus {
   const { git, proof } = facts;
   const branchLabel = git.branch === null ? "this detached HEAD" : `\`${git.branch}\``;
   const defaultLabel = git.defaultBranch ? `\`${git.defaultBranch}\`` : "the default branch";
@@ -442,8 +456,10 @@ export function classifyRepoStatus(facts: RepoStatusFacts): RepoStatus {
   }
   const doors = describeDoors(tracksWork ? facts.doors : null, tracksWork ? facts.doorsError : null);
   signals.push(...doors.signals);
+  const upgrade = describeUpgrade(files.hasVerifyDir ? facts.upgrade : null);
+  signals.push(...upgrade.signals);
 
-  return { ...core, signals, doorWarning: doors.warning, facts };
+  return { ...core, signals, doorWarning: doors.warning, upgradeWarning: upgrade.warning, facts };
 }
 
 /**
@@ -462,6 +478,9 @@ export function renderRepoStatusText(status: RepoStatus): string {
   ];
   if (status.doorWarning) {
     lines.push(`Warning: ${status.doorWarning}`);
+  }
+  if (status.upgradeWarning) {
+    lines.push(`Upgrade warning: ${status.upgradeWarning}`);
   }
   return lines.join("\n");
 }

@@ -14,6 +14,7 @@ Orchestrate the build from this thread; workers write the code in their own work
    - Run `npx potetobuild status --json`, then read the target spec (`docs/PRD.md`, `docs/spec.md`, or the path the owner gave) and `AGENTS.md`.
    - Call `orchestrator_capabilities` once per thread (and `t3_environment_links` when the build targets another machine).
    - If `.verify/artifacts/orchestrator-plan.json` already exists, resume from it instead of re-planning.
+   - On an already-bootstrapped repo, if `status` fails as an unknown command (pre-`v0.3.0`) or reports `upgradeWarning` / `facts.upgrade.needsUpgrade`, include it in Step 2's upfront question batch and offer `pb-upgrade` as its own standalone PR first.
 
 2. **Ask one upfront question batch:**
    - If product goals, stack, billing/auth rules, or edge cases are missing or ambiguous in the spec, ask ALL clarifying questions in one concise batch before any code is written.

@@ -18,15 +18,15 @@
 
 ## Feature: Runtime Harness and Proof Bundle (`verify:runtime` and `proof-summary`)
 - **Reach:** Run `npm run verify:runtime` followed by `node dist/cli/index.js proof-summary --run-dir .verify/artifacts/latest`
-- **Proof:** Executes 10 red-to-green proofs against a live fixture HTTP app in headless Chromium and isolated temp git repos, tears down spawned processes, and writes non-empty `proof.json`, `proof.md`, and PNG screenshots in `.verify/artifacts/latest/`.
+- **Proof:** Executes 11 red-to-green proofs against a live fixture HTTP app in headless Chromium and isolated temp git repos, tears down spawned processes, and writes non-empty `proof.json`, `proof.md`, and PNG screenshots in `.verify/artifacts/latest/`.
 
 ## Feature: Opt-In T3 Skill Installer (`install-skills`)
 - **Reach:** Run `node dist/cli/index.js install-skills --target all --home <dir>` and `--uninstall`
-- **Proof:** Creates valid symlinks for all 8 skills (`pb-bootstrap`, `pb-execute`, `pb-fix`, `pb-grade`, `pb-guide`, `pb-no-comments`, `pb-ratchet`, `pb-verify`) in `.claude/skills`, `.gemini/config/skills`, and `.cursor/skills` without touching unrelated skills, and cleanly removes only its own symlinks on `--uninstall`.
+- **Proof:** Creates valid symlinks for all 9 skills (`pb-bootstrap`, `pb-execute`, `pb-fix`, `pb-grade`, `pb-guide`, `pb-no-comments`, `pb-ratchet`, `pb-upgrade`, `pb-verify`) in `.claude/skills`, `.gemini/config/skills`, and `.cursor/skills` (27 symlinks with `--target all`) without touching unrelated skills, and cleanly removes only its own symlinks on `--uninstall`.
 
 ## Feature: Workflow Stage Report (`status`)
 - **Reach:** Run `node dist/cli/index.js status <dir>` (optionally `--base <ref>` or `--json`)
-- **Proof:** Reports exactly one stage (`empty-repo`, `spec-only`, `needs-bootstrap`, `ready-for-task`, `needs-verify`, `needs-grade`, `ready-for-pr`, `merged-cleanup`) with observed signals, one next step, and stay-or-fresh-thread advice; falls back to `needs-verify` when the work tree no longer matches the fingerprint recorded in the proof, keeps a passing proof filtered with `--flow` (`filteredFlows`) at `needs-verify` with proof state `partial`, ignores a grade older than the proof, reports `merged-cleanup` only when the branch's work is in the base, and warns that `one-way-door-approved` is required when changed files are `HUMAN_REVIEW_REQUIRED`.
+- **Proof:** Reports exactly one stage (`empty-repo`, `spec-only`, `needs-bootstrap`, `ready-for-task`, `needs-verify`, `needs-grade`, `ready-for-pr`, `merged-cleanup`) with observed signals, one next step, and stay-or-fresh-thread advice; falls back to `needs-verify` when the work tree no longer matches the fingerprint recorded in the proof, keeps a passing proof filtered with `--flow` (`filteredFlows`) at `needs-verify` with proof state `partial`, ignores a grade older than the proof, reports `merged-cleanup` only when the branch's work is in the base, warns that `one-way-door-approved` is required when changed files are `HUMAN_REVIEW_REQUIRED`, and reports upgrade gaps in `facts.upgrade` with an `upgradeWarning` that recommends `pb-upgrade` while keeping the stage unchanged.
 
 ## Feature: Runtime Production-Isolation Guard (`assertSafeRuntimeEnv`)
 - **Reach:** Import `assertSafeRuntimeEnv` (or `checkRuntimeEnv`) from `potetobuild/verify` and call it at the top of `.verify/runtime.mjs`
@@ -35,3 +35,7 @@
 ## Feature: Flow-Filtered Runtime Runs (`parseRuntimeArgs`, `selectRuntimeFlows`)
 - **Reach:** Run `npm run verify:runtime -- --flow <id>[,<id>]` (or `--list-flows`) in a repo whose `.verify/runtime.mjs` uses `parseRuntimeArgs` and `selectRuntimeFlows`
 - **Proof:** A filtered run writes `filteredFlows` into `proof.json`, renders a `PARTIAL RUN` verdict in `proof.md`, and `status` stays at `needs-verify` (proof state `partial`); an unfiltered run on the same work tree moves `status` to `needs-grade` (proof state `passing`).
+
+## Feature: Upgrade Gap Detection (`status` `facts.upgrade`)
+- **Reach:** Run `node dist/cli/index.js status <dir> --json` in a bootstrapped repo pinned to an older potetobuild
+- **Proof:** A repo pinned to `#v0.2.0` whose `.verify/runtime.mjs` lacks `assertSafeRuntimeEnv` and `--flow` support reports `facts.upgrade.needsUpgrade: true` with `potetobuild-version`, `runtime-env-guard`, and `runtime-flow-filter` gaps and a non-null `upgradeWarning`, at the same stage (`ready-for-task`); after bumping to `#v0.5.0` and wiring `assertSafeRuntimeEnv`, `parseRuntimeArgs`, and `selectRuntimeFlows`, it reports `needsUpgrade: false`, `gaps: []`, and `upgradeWarning: null`.

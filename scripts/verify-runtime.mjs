@@ -543,6 +543,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
       "pb-guide",
       "pb-no-comments",
       "pb-ratchet",
+      "pb-upgrade",
       "pb-verify",
     ];
     for (const targetBase of [
@@ -928,6 +929,95 @@ document.getElementById("clear-discount").addEventListener("click", () => {
       greenObserved: "an unfiltered run on the same work tree moved status to needs-grade with proof state passing",
     });
 
+    const upgradeRepo = path.join(tmpWorkspace, "upgrade-git-app");
+    fs.mkdirSync(upgradeRepo, { recursive: true });
+    const upgradeGit = (...gitArgs) => execFileSync("git", gitArgs, { cwd: upgradeRepo, stdio: "ignore" });
+    const readUpgradeStatus = () => {
+      const res = runCliSubprocess(["status", upgradeRepo, "--json"], REPO_ROOT);
+      assert.equal(res.status, 0, `status --json failed: ${res.stderr}`);
+      return JSON.parse(res.stdout);
+    };
+    upgradeGit("init", "-b", "main");
+    upgradeGit("config", "user.name", "Test");
+    upgradeGit("config", "user.email", "test@example.com");
+    const upgradePkgPath = path.join(upgradeRepo, "package.json");
+    fs.writeFileSync(
+      upgradePkgPath,
+      JSON.stringify({
+        name: "legacy-app",
+        devDependencies: { potetobuild: "github:0xTropics/potetobuild#v0.2.0" },
+        scripts: {},
+      }),
+      "utf8"
+    );
+    const initUpgradeRepo = runCliSubprocess(["init", upgradeRepo], REPO_ROOT);
+    assert.equal(initUpgradeRepo.status, 0, `init upgrade repo failed: ${initUpgradeRepo.stderr}`);
+    const upgradeRuntimePath = path.join(upgradeRepo, ".verify", "runtime.mjs");
+    const legacyRuntime = [
+      'import path from "node:path";',
+      'import { createProofRun } from "potetobuild/verify";',
+      "",
+      'const flows = [{ id: "checkout", name: "Checkout discount", run: async () => {} }];',
+      'const proofRun = createProofRun(path.resolve(".verify/artifacts"), "legacy-app");',
+      "for (const flow of flows) {",
+      "  await flow.run(proofRun);",
+      "}",
+      "proofRun.finalize();",
+      "",
+    ].join("\n");
+    fs.writeFileSync(upgradeRuntimePath, legacyRuntime, "utf8");
+    upgradeGit("add", "-A");
+    upgradeGit("commit", "-m", "bootstrap with potetobuild v0.2.0");
+
+    const legacyStatus = readUpgradeStatus();
+    assert.equal(legacyStatus.stage, "ready-for-task", "upgrade gaps must not change the stage");
+    assert.equal(legacyStatus.facts.upgrade.needsUpgrade, true, "a v0.2.0 repo must report needsUpgrade");
+    const legacyGapIds = legacyStatus.facts.upgrade.gaps.map((gap) => gap.id);
+    for (const id of ["potetobuild-version", "runtime-env-guard", "runtime-flow-filter"]) {
+      assert.ok(legacyGapIds.includes(id), `Expected upgrade gap ${id}, got ${legacyGapIds.join(", ")}`);
+    }
+    assert.match(legacyStatus.upgradeWarning, /pb-upgrade/);
+
+    const upgradePkg = JSON.parse(fs.readFileSync(upgradePkgPath, "utf8"));
+    upgradePkg.devDependencies.potetobuild = "github:0xTropics/potetobuild#v0.5.0";
+    fs.writeFileSync(upgradePkgPath, JSON.stringify(upgradePkg), "utf8");
+    const patchedRuntime = legacyRuntime
+      .replace(
+        'import { createProofRun } from "potetobuild/verify";',
+        'import { assertSafeRuntimeEnv, createProofRun, parseRuntimeArgs, selectRuntimeFlows } from "potetobuild/verify";'
+      )
+      .replace(
+        "const proofRun =",
+        "assertSafeRuntimeEnv();\nconst selection = selectRuntimeFlows(flows, parseRuntimeArgs().flows);\nconst proofRun ="
+      )
+      .replace("for (const flow of flows)", "for (const flow of selection.selected)")
+      .replace(
+        "proofRun.finalize();",
+        "proofRun.finalize(selection.filtered ? { filteredFlows: selection.selected.map((flow) => flow.id) } : {});"
+      );
+    assert.notEqual(patchedRuntime, legacyRuntime, "the upgrade patch must change .verify/runtime.mjs");
+    fs.writeFileSync(upgradeRuntimePath, patchedRuntime, "utf8");
+    upgradeGit("add", "-A");
+    upgradeGit("commit", "-m", "upgrade potetobuild to v0.5.0");
+
+    const upgradedStatus = readUpgradeStatus();
+    assert.equal(upgradedStatus.stage, "ready-for-task", "the stage must stay ready-for-task after the upgrade");
+    assert.equal(upgradedStatus.facts.upgrade.needsUpgrade, false, "an upgraded repo must not report needsUpgrade");
+    assert.deepEqual(upgradedStatus.facts.upgrade.gaps, []);
+    assert.equal(upgradedStatus.upgradeWarning, null);
+
+    proofRun.addCheck({
+      id: "proof-11-upgrade-gap-detection",
+      name: "Upgrade gap detection in status (facts.upgrade, upgradeWarning)",
+      kind: "mutation",
+      status: "PASS",
+      command: "potetobuild status <fixture> --json",
+      redObserved:
+        "a repo pinned to #v0.2.0 with a runtime.mjs lacking the env guard and --flow support reported needsUpgrade with potetobuild-version, runtime-env-guard, and runtime-flow-filter gaps and an upgradeWarning, while staying at ready-for-task",
+      greenObserved:
+        "after bumping to #v0.5.0 and wiring assertSafeRuntimeEnv, parseRuntimeArgs, and selectRuntimeFlows, status reported needsUpgrade false, no gaps, and upgradeWarning null at ready-for-task",
+    });
+
     const { doorsStatus: repoDoorsStatus, doorsReasons: repoDoorsReasons } = getRepoDoorInfo();
     const finalized = proofRun.finalize({
       doorsStatus: repoDoorsStatus,
@@ -938,7 +1028,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
         '  Code --> Total["Total updates $54.98 -> $44.98"]',
         '  Total --> Clear["Click Clear -> $54.98"]',
       ].join("\n"),
-      summary: "All 10 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
+      summary: "All 11 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
     });
 
     const summaryOut = execFileSync(

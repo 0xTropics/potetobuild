@@ -14,6 +14,7 @@ const ALL_SKILLS = [
   "pb-guide",
   "pb-no-comments",
   "pb-ratchet",
+  "pb-upgrade",
   "pb-verify",
 ];
 
@@ -238,11 +239,114 @@ Body
     expect(content).toMatch(/unless the user explicitly asks for `high`/);
   });
 
-  it("installs all 8 skills and every skill passes validation with a short What's next footer", () => {
+  it("pb-upgrade ships as a standalone, non-destructive upgrade PR gated on full proof, a capped grade, and owner approval", () => {
+    const content = readSkill("pb-upgrade");
+    expect(validateSkillMarkdown("skills/pb-upgrade/SKILL.md", content)).toEqual([]);
+    expect(content).toMatch(/^name: pb-upgrade$/m);
+
+    const footerLines = whatsNextLines(content);
+    expect(footerLines, 'pb-upgrade is missing a "## What\'s next" footer').toBeDefined();
+    expect(footerLines?.length).toBeGreaterThanOrEqual(2);
+    expect(footerLines?.length).toBeLessThanOrEqual(4);
+
+    expect(content).toContain("potetobuild status --json");
+    expect(content).toContain("Unknown command 'status'");
+    expect(content).toContain("pre-`v0.3.0`");
+    expect(content).toContain("0xTropics/potetobuild");
+    expect(content).toMatch(/`\.verify\/` config is missing[^\n]*`pb-bootstrap` instead/);
+
+    expect(content).toMatch(/origin\/<default>/);
+    expect(content).toContain("chore/potetobuild-upgrade-v<version>");
+    expect(content).toMatch(/never edit[^\n]*`main`\/`master`/i);
+    expect(content).toMatch(/never mix a `potetobuild` upgrade into a client bug-fix or feature PR/i);
+
+    expect(content).toContain("npm install -D github:0xTropics/potetobuild#<tag>");
+    expect(content).toContain("potetobuild init --dry-run");
+    expect(content).toContain("`facts.upgrade.gaps`");
+    expect(content).toMatch(/no `facts\.upgrade`[^\n]*`potetobuild` version in `package\.json`/);
+    expect(content).toMatch(/without overwriting/i);
+    expect(content).toMatch(/never run `init --force`/i);
+
+    expect(content).toMatch(/close ONLY the reported gaps/i);
+    for (const piece of [
+      "assertSafeRuntimeEnv()",
+      "parseRuntimeArgs",
+      "selectRuntimeFlows",
+      "--flow",
+      "--list-flows",
+      "filteredFlows",
+      "next typegen &&",
+      ".github/workflows/potetobuild-ci.yml",
+    ]) {
+      expect(content, piece).toContain(piece);
+    }
+    expect(content).toMatch(
+      /preserve every existing boundary rule, one-way-door rule, `\.verify\/feature-map\.md` flow, allowlisted timer, and runtime check/i
+    );
+    expect(content).toMatch(/never infer scope changes/i);
+
+    expect(content).toContain("full unfiltered `pb-verify`");
+    expect(content).toMatch(/cross-model `pb-grade` \(2-round cap\)/);
+    expect(content).toContain("grade.json");
+    expect(content).toContain("pull_request_create");
+    expect(content).toMatch(/no `Co-Authored-By` or AI attribution/);
+    expect(content).toMatch(/never merge without the owner's approval/i);
+    expect(content).toContain("one-way-door-approved");
+    expect(content.indexOf("full unfiltered `pb-verify`")).toBeLessThan(content.indexOf("pull_request_create"));
+  });
+
+  it("pb-fix, pb-execute, and pb-guide surface upgrade gaps and pre-v0.3.0 installs and point at pb-upgrade", () => {
+    const fix = readSkill("pb-fix");
+    expect(fix).toMatch(/unknown command \(pre-`v0\.3\.0`\)/);
+    expect(fix).toContain("`upgradeWarning` / `facts.upgrade.needsUpgrade`");
+    expect(fix).toMatch(/`pb-upgrade` in its own quick PR first \(recommended\)/);
+    expect(fix).toMatch(/skip the upgrade and go straight to the fix/);
+    expect(fix).toMatch(/never silently mix a `potetobuild` upgrade into a bug-fix or feature PR/i);
+    expect(fix.indexOf("`pb-upgrade`")).toBeLessThan(fix.indexOf("**Triage and locate:**"));
+    expect(fix).toMatch(/skips upgrading a pre-`v0\.4\.0` repo, inspect `\.verify\/runtime\.mjs` manually/);
+    expect(fix).toMatch(/full unfiltered `npm run verify:runtime` \(no `--flow`/);
+
+    const execute = readSkill("pb-execute");
+    expect(execute).toMatch(/unknown command \(pre-`v0\.3\.0`\)/);
+    expect(execute).toContain("`upgradeWarning` / `facts.upgrade.needsUpgrade`");
+    expect(execute).toMatch(/Step 2's upfront question batch/);
+    expect(execute).toMatch(/`pb-upgrade` as its own standalone PR first/);
+    expect(execute.indexOf("`pb-upgrade`")).toBeLessThan(execute.indexOf("**Ask one upfront question batch:**"));
+
+    const guide = readSkill("pb-guide");
+    expect(guide).toContain("`upgradeWarning`");
+    expect(guide).toMatch(/unknown command[^\n]*`\.verify\/`/);
+    expect(guide).toContain("pre-`v0.3.0`");
+    expect(guide).toMatch(/recommend running `pb-upgrade` as its own quick PR before starting the next task/);
+    expect(guide).toMatch(/does not change the repo/i);
+    expect(guide).toMatch(/ask before/i);
+    expect(whatsNextLines(guide)).toBeUndefined();
+  });
+
+  it("ships an optional FIX-REQUEST template for multi-item pb-fix batches", () => {
+    const template = fs.readFileSync(path.resolve(import.meta.dirname, "../templates/FIX-REQUEST.md"), "utf8");
+    expect(template).toContain("Run pb-fix on this");
+    expect(template).toMatch(/optional/i);
+    expect(template).toMatch(/^## Item 1 \(Bug\)$/m);
+    expect(template).toMatch(/^## Item 2 \(Small Feature\)$/m);
+    for (const field of [
+      "**Where / Flow:**",
+      "**What's wrong / Goal:**",
+      "**Expected behavior:**",
+      "**Screenshot / Error log:**",
+      "**Out of scope / Do not touch:**",
+    ]) {
+      expect(template.split(field).length - 1, field).toBe(2);
+    }
+    expect(template).toMatch(/^## Constraints & Decisions$/m);
+    expect(template.indexOf("## Item 2 (Small Feature)")).toBeLessThan(template.indexOf("## Constraints & Decisions"));
+  });
+
+  it("installs all 9 skills and every skill passes validation with a short What's next footer", () => {
     const homeDir = makeTempDir("pb-home-");
     const installed = installSkills({ sourceSkillsDir: REPO_SKILLS_DIR, homeDir, target: "all" });
     expect(installed.skills).toEqual(ALL_SKILLS);
-    expect(installed.actions.filter((a) => a.status === "linked")).toHaveLength(24);
+    expect(installed.actions.filter((a) => a.status === "linked")).toHaveLength(27);
     for (const skill of ALL_SKILLS) {
       expect(fs.lstatSync(path.join(homeDir, ".claude", "skills", skill)).isSymbolicLink()).toBe(true);
     }

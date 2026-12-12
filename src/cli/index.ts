@@ -17,6 +17,7 @@ import {
   readRepoFileFacts,
   renderRepoStatusText,
 } from "../core/status.js";
+import { readUpgradeFacts } from "../core/upgrade.js";
 import { computeWorkTreeFingerprint } from "../verify/index.js";
 
 type StackKind = "nextjs" | "node" | "generic";
@@ -91,6 +92,15 @@ const SCHEMAS: Record<string, CommandSchema> = {
 function getPackageRoot(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(here, "../..");
+}
+
+function readCliVersion(): string | null {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(getPackageRoot(), "package.json"), "utf8")) as { version?: unknown };
+    return typeof pkg.version === "string" ? pkg.version : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseCommandArgs(args: string[], schema: CommandSchema): ParsedCommandArgs {
@@ -1197,6 +1207,7 @@ function cmdStatus(args: string[]): number {
     proof: readProofFacts(root, files.hasVerifyDir && hasWork ? computeWorkTreeFingerprint(root) : null),
     doors,
     doorsError,
+    upgrade: readUpgradeFacts(root, readCliVersion()),
   });
 
   if (flags.booleans.has("json")) {
