@@ -230,4 +230,54 @@ describe("proof bundle validation and rendering", () => {
     expect(hardenedMd).toContain("### &lt;script&gt;x&lt;/script&gt; # Label heading");
     expect(hardenedMd).toContain("![&lt;script&gt;x&lt;/script&gt; # Label heading](shots/%28view%29.png)");
   });
+
+  it("validates filteredFlows and never reports a filtered run as safe to merge", () => {
+    const runDir = makeTempRunDir();
+    const baseBundle: ProofBundle = {
+      version: 1,
+      runId: "run-partial",
+      timestamp: "2026-12-11T12:00:00Z",
+      repoName: "shop",
+      overallStatus: "PASS",
+      doorsStatus: "TWO_WAY_DOOR",
+      checks: [{ id: "checkout", name: "Checkout flow", kind: "runtime", status: "PASS" }],
+      artifacts: [],
+    };
+
+    expect(validateProofBundle({ ...baseBundle, filteredFlows: ["checkout"] }, runDir)).toEqual([]);
+    expect(validateProofBundle({ ...baseBundle, filteredFlows: [] }, runDir).length).toBeGreaterThan(0);
+    expect(validateProofBundle({ ...baseBundle, filteredFlows: ["  "] }, runDir).length).toBeGreaterThan(0);
+    expect(validateProofBundle({ ...baseBundle, filteredFlows: [42] }, runDir).length).toBeGreaterThan(0);
+    expect(validateProofBundle({ ...baseBundle, filteredFlows: "checkout" }, runDir).length).toBeGreaterThan(0);
+
+    const partial = describeHumanVerdict({ ...baseBundle, filteredFlows: ["checkout", "login"] });
+    expect(partial.headline).toMatch(/^PARTIAL RUN — Filtered to: checkout, login/);
+    expect(partial.headline).not.toMatch(/SAFE TO MERGE|CHECKS PASSED/);
+    expect(`${partial.headline} ${partial.guidance}`).toMatch(/full verify:runtime/);
+    expect(`${partial.headline} ${partial.guidance}`).toMatch(/pb-grade/);
+
+    for (const variant of [
+      { doorsStatus: undefined },
+      { doorsStatus: "HUMAN_REVIEW_REQUIRED" as const },
+      {
+        checks: [
+          baseBundle.checks[0]!,
+          { id: "opt", name: "Optional", kind: "runtime" as const, status: "SKIPPED" as const, details: "No Docker daemon" },
+        ],
+      },
+    ]) {
+      const headline = describeHumanVerdict({ ...baseBundle, ...variant, filteredFlows: ["checkout"] }).headline;
+      expect(headline).toMatch(/^PARTIAL RUN/);
+    }
+    expect(describeHumanVerdict({ ...baseBundle, overallStatus: "FAIL", filteredFlows: ["checkout"] }).headline).toBe(
+      "DO NOT MERGE — Verification failed"
+    );
+
+    const md = renderProofMarkdown({ ...baseBundle, filteredFlows: ["checkout", "evil\n## Injected <b>x</b>"] });
+    expect(md).not.toContain("SAFE TO MERGE");
+    expect(md).toContain("> **Verdict: PARTIAL RUN — Filtered to: checkout, evil ## Injected &lt;b&gt;x&lt;/b&gt;");
+    expect(md).toContain("- **Filtered Flows:** checkout, evil ## Injected &lt;b&gt;x&lt;/b&gt;");
+    expect(md).not.toContain("\n## Injected");
+    expect(renderProofMarkdown(baseBundle)).not.toContain("Filtered Flows");
+  });
 });

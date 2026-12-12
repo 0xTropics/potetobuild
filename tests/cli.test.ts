@@ -754,4 +754,97 @@ describe("potetobuild CLI", () => {
     );
     expect(bootstrapSkill).toContain(NEXT_TYPECHECK);
   });
+
+  it("init writes a starter runtime that guards the env, lists and filters flows, and records partial runs", () => {
+    const repo = makeTempDir("pb-starter-flows-");
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "flow-app", scripts: {} }));
+    expect(runCli(["init", repo, "--stack", "node"])).toBe(0);
+
+    const runtimePath = path.join(repo, ".verify", "runtime.mjs");
+    const starter = fs.readFileSync(runtimePath, "utf8");
+    expect(starter).toMatch(
+      /import \{ assertSafeRuntimeEnv, createProofRun, parseRuntimeArgs, selectRuntimeFlows \} from "potetobuild\/verify";/
+    );
+    expect(starter).toContain("assertSafeRuntimeEnv()");
+    expect(starter).toContain("const flows = [];");
+
+    fs.mkdirSync(path.join(repo, "node_modules"), { recursive: true });
+    fs.symlinkSync(path.resolve(import.meta.dirname, ".."), path.join(repo, "node_modules", "potetobuild"));
+    const latestProof = path.join(repo, ".verify", "artifacts", "latest", "proof.json");
+    const cleanEnv = { PATH: process.env.PATH ?? "" };
+    const runStarter = (args: string[], extraEnv: Record<string, string> = {}) =>
+      spawnSync(process.execPath, [runtimePath, ...args], { cwd: repo, encoding: "utf8", env: { ...cleanEnv, ...extraEnv } });
+
+    const listed = runStarter(["--list-flows"]);
+    expect(listed.status).toBe(0);
+    expect(listed.stdout).toMatch(/no runtime flows are configured/i);
+    expect(fs.existsSync(latestProof)).toBe(false);
+
+    const unknown = runStarter(["--flow", "checkout"]);
+    expect(unknown.status).toBe(1);
+    expect(unknown.stderr).toMatch(/no flows are configured/i);
+    expect(fs.existsSync(latestProof)).toBe(false);
+
+    const unsafe = runStarter([], {
+      DATABASE_URL: "postgres://adminuser:hunter2pass@db.example.com/app",
+      STRIPE_SECRET_KEY: "sk_live_SUPERSECRET",
+    });
+    expect(unsafe.status).toBe(1);
+    expect(unsafe.stderr).toContain("DATABASE_URL");
+    expect(unsafe.stderr).toContain("STRIPE_SECRET_KEY");
+    for (const secret of ["hunter2pass", "SUPERSECRET", "adminuser"]) {
+      expect(unsafe.stdout + unsafe.stderr).not.toContain(secret);
+    }
+    expect(fs.existsSync(latestProof)).toBe(false);
+
+    const unconfigured = runStarter([]);
+    expect(unconfigured.status).toBe(1);
+    const unconfiguredProof = JSON.parse(fs.readFileSync(latestProof, "utf8")) as {
+      overallStatus: string;
+      checks: Array<{ id: string }>;
+      filteredFlows?: string[];
+    };
+    expect(unconfiguredProof.overallStatus).toBe("FAIL");
+    expect(unconfiguredProof.checks.map((c) => c.id)).toEqual(["starter-unconfigured"]);
+    expect(unconfiguredProof.filteredFlows).toBeUndefined();
+
+    fs.writeFileSync(
+      runtimePath,
+      starter.replace(
+        "const flows = [];",
+        `const flows = [
+  { id: "home", name: "Home page", run: async (proofRun) => proofRun.addCheck({ id: "home", name: "Home", kind: "runtime", status: "PASS" }) },
+  { id: "checkout", name: "Checkout", run: async (proofRun) => proofRun.addCheck({ id: "checkout", name: "Checkout", kind: "runtime", status: "PASS" }) },
+];`
+      )
+    );
+
+    const listedConfigured = runStarter(["--list-flows"]);
+    expect(listedConfigured.status).toBe(0);
+    expect(listedConfigured.stdout).toContain("home");
+    expect(listedConfigured.stdout).toContain("checkout");
+
+    const partial = runStarter(["--flow", "checkout"]);
+    expect(partial.status).toBe(0);
+    const partialProof = JSON.parse(fs.readFileSync(latestProof, "utf8")) as {
+      overallStatus: string;
+      checks: Array<{ id: string }>;
+      filteredFlows?: string[];
+    };
+    expect(partialProof.overallStatus).toBe("PASS");
+    expect(partialProof.checks.map((c) => c.id)).toEqual(["checkout"]);
+    expect(partialProof.filteredFlows).toEqual(["checkout"]);
+    expect(fs.readFileSync(path.join(repo, ".verify", "artifacts", "latest", "proof.md"), "utf8")).toContain(
+      "PARTIAL RUN"
+    );
+
+    const full = runStarter([]);
+    expect(full.status).toBe(0);
+    const fullProof = JSON.parse(fs.readFileSync(latestProof, "utf8")) as {
+      checks: Array<{ id: string }>;
+      filteredFlows?: string[];
+    };
+    expect(fullProof.checks.map((c) => c.id)).toEqual(["home", "checkout"]);
+    expect(fullProof.filteredFlows).toBeUndefined();
+  });
 });
