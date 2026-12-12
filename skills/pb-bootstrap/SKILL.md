@@ -24,6 +24,7 @@ Set up Layers 1-3 of the trust pyramid in the target repository before trusting 
 3. **Author concrete verification:**
    - Replace `<fill ...>` placeholders in `.verify/feature-map.md` with real features (`**Reach:**` and `**Proof:**`) so `check-repo` passes.
    - Implement `.verify/runtime.mjs` using `potetobuild/verify` helpers (`startManagedProcess`, `waitForHttpReady`, `stopManagedProcess`, `createProofRun`), keeping local runs offline-isolated (fake/local DB URLs and non-localhost browser request blocking), replacing `starter-unconfigured` with real PASS/FAIL checks (plus `SKIPPED` with an explicit reason only for env-gated suites when a local prerequisite like Docker or hosted secrets is absent), recording screenshot artifacts, `doorsReasons`, and an optional Mermaid `flowDiagram` on `finalize(...)`, and always tearing down spawned processes in `finally`.
+   - Inside `.verify/runtime.mjs`, call `assertSafeRuntimeEnv()` (the production-isolation guard) before anything starts, and use `parseRuntimeArgs` / `selectRuntimeFlows` so `--flow <id>` and `--list-flows` work.
    - Wire `verify:static` and `verify:runtime` scripts into `package.json`.
 
 4. **Execute end-to-end before finishing:**

@@ -6,8 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertSafeRuntimeEnv,
+  checkRuntimeEnv,
   computeWorkTreeFingerprint,
   createProofRun,
+  parseRuntimeArgs,
+  selectRuntimeFlows,
   startManagedProcess,
   stopManagedProcess,
   waitForHttpReady,
@@ -454,5 +458,81 @@ console.log("PARENT_STARTED:" + child.pid);
     expect(diskMd).toContain("NEEDS YOUR REVIEW — Touches high-impact areas");
     expect(diskMd).toContain("![Checkout screenshot](shots/fixed%20screen.png)");
     expect(diskMd).toContain("```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```");
+  });
+
+  it("re-exports the runtime env guard", () => {
+    expect(checkRuntimeEnv({ DATABASE_URL: "postgres://localhost/app" }).safe).toBe(true);
+    expect(() => assertSafeRuntimeEnv({ STRIPE_SECRET_KEY: "sk_live_x" })).toThrow(/STRIPE_SECRET_KEY/);
+  });
+
+  it("parses --flow and --list-flows runtime arguments", () => {
+    expect(parseRuntimeArgs([])).toEqual({ flows: [], listFlows: false });
+    expect(parseRuntimeArgs(["--list-flows"])).toEqual({ flows: [], listFlows: true });
+    expect(parseRuntimeArgs(["--flow", "checkout"])).toEqual({ flows: ["checkout"], listFlows: false });
+    expect(parseRuntimeArgs(["--flow=checkout"])).toEqual({ flows: ["checkout"], listFlows: false });
+    expect(parseRuntimeArgs(["--flow", "checkout, login"]).flows).toEqual(["checkout", "login"]);
+    expect(parseRuntimeArgs(["--flow", "checkout", "--flow=login", "--flow", "checkout"]).flows).toEqual([
+      "checkout",
+      "login",
+    ]);
+    expect(parseRuntimeArgs(["--other", "x", "--flow", "a,"]).flows).toEqual(["a"]);
+
+    expect(() => parseRuntimeArgs(["--flow"])).toThrow(/--flow requires a flow name/);
+    expect(() => parseRuntimeArgs(["--flow", "--list-flows"])).toThrow(/--flow requires a flow name/);
+    expect(() => parseRuntimeArgs(["--flow="])).toThrow(/--flow requires a flow name/);
+    expect(() => parseRuntimeArgs(["--flow", " , "])).toThrow(/--list-flows/);
+
+    const previousArgv = process.argv;
+    process.argv = [previousArgv[0]!, "runtime.mjs", "--flow", "login"];
+    try {
+      expect(parseRuntimeArgs()).toEqual({ flows: ["login"], listFlows: false });
+    } finally {
+      process.argv = previousArgv;
+    }
+  });
+
+  it("selects runtime flows by id, name, or slugified name in declared order", () => {
+    const flows = [
+      { id: "home", name: "Home page" },
+      { id: "checkout", name: "Checkout Discount" },
+      { id: "login" },
+    ];
+
+    expect(selectRuntimeFlows(flows, [])).toEqual({ selected: flows, filtered: false });
+    expect(selectRuntimeFlows(flows, []).selected).not.toBe(flows);
+    expect(selectRuntimeFlows(flows, ["LOGIN", "checkout"])).toEqual({
+      selected: [flows[1], flows[2]],
+      filtered: true,
+    });
+    expect(selectRuntimeFlows(flows, ["Checkout Discount"]).selected).toEqual([flows[1]]);
+    expect(selectRuntimeFlows(flows, ["checkout-discount"]).selected).toEqual([flows[1]]);
+    expect(selectRuntimeFlows(flows, ["home-page", "home"]).selected).toEqual([flows[0]]);
+    expect(selectRuntimeFlows(flows, ["home", "checkout", "login"])).toEqual({ selected: flows, filtered: false });
+    expect(() => selectRuntimeFlows(flows, ["check"])).toThrow(/Unknown runtime flow "check"/);
+  });
+
+  it("rejects unknown runtime flows with the list of available ids", () => {
+    const flows = [{ id: "home" }, { id: "checkout", name: "Checkout" }];
+    expect(() => selectRuntimeFlows(flows, ["checkout", "nope"])).toThrow(/Unknown runtime flow "nope".*home, checkout/s);
+    expect(() => selectRuntimeFlows([], ["nope"])).toThrow(/no flows are configured/i);
+  });
+
+  it("records filteredFlows in the Proof Bundle only when non-empty", () => {
+    const baseArtifacts = makeTempDir();
+    const partialRun = createProofRun(baseArtifacts, "demo", "partial-run");
+    partialRun.addCheck({ id: "checkout", name: "Checkout works", kind: "runtime", status: "PASS" });
+    const partial = partialRun.finalize({ doorsStatus: "TWO_WAY_DOOR", filteredFlows: ["checkout"] });
+    expect(partial.bundle.filteredFlows).toEqual(["checkout"]);
+    const diskJson = JSON.parse(fs.readFileSync(partial.proofJsonPath, "utf8")) as { filteredFlows?: string[] };
+    expect(diskJson.filteredFlows).toEqual(["checkout"]);
+    const diskMd = fs.readFileSync(partial.proofMdPath, "utf8");
+    expect(diskMd).toContain("PARTIAL RUN");
+    expect(diskMd).not.toContain("SAFE TO MERGE");
+
+    const fullRun = createProofRun(baseArtifacts, "demo", "full-run");
+    fullRun.addCheck({ id: "checkout", name: "Checkout works", kind: "runtime", status: "PASS" });
+    const full = fullRun.finalize({ doorsStatus: "TWO_WAY_DOOR", filteredFlows: [] });
+    expect("filteredFlows" in full.bundle).toBe(false);
+    expect(fs.readFileSync(full.proofMdPath, "utf8")).toContain("SAFE TO MERGE");
   });
 });

@@ -21,6 +21,7 @@ Done means proven. Unit tests and compilation alone do not prove user-facing beh
 3. **Prove behavior at runtime:**
    - Check `.verify/feature-map.md` for all flows touched by the change.
    - Run `npm run verify:runtime` to exercise the real running app (UI via Playwright/browser, CLI via subprocess, API via real HTTP) and check side effects (files written, DB state, DOM state).
+   - `--flow <id>` is for fast iteration only. A full unfiltered `npm run verify:runtime` is required before `pb-grade` or a PR; a partial proof leaves the repo at `needs-verify`.
    - Verify no orphan processes or ports remain after teardown.
 
 4. **Validate and report Proof Bundle:**

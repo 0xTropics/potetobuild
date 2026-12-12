@@ -12,6 +12,14 @@ import {
 } from "../core/proof.js";
 import { isProofArtifactPath } from "../core/status.js";
 
+export {
+  type RuntimeEnvCheckOptions,
+  type RuntimeEnvCheckResult,
+  type RuntimeEnvViolation,
+  assertSafeRuntimeEnv,
+  checkRuntimeEnv,
+} from "../core/env-guard.js";
+
 export interface ManagedProcessOptions {
   cwd: string;
   env?: NodeJS.ProcessEnv;
@@ -256,6 +264,96 @@ export async function waitForLogPattern(
   throw new Error(`Timed out waiting for log pattern ${String(pattern)} in ${logFile}`);
 }
 
+export interface ParsedRuntimeArgs {
+  flows: string[];
+  listFlows: boolean;
+}
+
+const FLOW_VALUE_HINT =
+  "--flow requires a flow name, for example `--flow checkout` or `--flow checkout,login`; run with --list-flows to see the available flows.";
+
+/**
+ * Parse runtime-harness arguments (default `process.argv.slice(2)`): `--flow <name>`, `--flow=<name>`,
+ * comma-separated or repeated `--flow` values, and `--list-flows`. Other arguments are ignored.
+ */
+export function parseRuntimeArgs(argv: readonly string[] = process.argv.slice(2)): ParsedRuntimeArgs {
+  const flows: string[] = [];
+  let listFlows = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--list-flows") {
+      listFlows = true;
+      continue;
+    }
+    let value: string | undefined;
+    if (arg === "--flow") {
+      value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) throw new Error(FLOW_VALUE_HINT);
+      i++;
+    } else if (arg.startsWith("--flow=")) {
+      value = arg.slice("--flow=".length);
+    } else {
+      continue;
+    }
+    const names = value
+      .split(",")
+      .map((name) => name.trim())
+      .filter((name) => name.length > 0);
+    if (names.length === 0) throw new Error(FLOW_VALUE_HINT);
+    for (const name of names) {
+      if (!flows.includes(name)) flows.push(name);
+    }
+  }
+  return { flows, listFlows };
+}
+
+export interface RuntimeFlowSpec {
+  id: string;
+  name?: string;
+}
+
+function slugifyFlowName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function flowMatches(flow: RuntimeFlowSpec, requested: string): boolean {
+  const wanted = requested.trim().toLowerCase();
+  if (flow.id.trim().toLowerCase() === wanted) return true;
+  if (flow.name === undefined) return false;
+  return flow.name.trim().toLowerCase() === wanted || slugifyFlowName(flow.name) === wanted;
+}
+
+/**
+ * Pick the flows named in `requested` (case-insensitive match on `id`, `name`, or slugified `name`), keeping
+ * the order of `available`. An empty request selects every flow. `filtered` is true when some flows were left
+ * out. Throws on an unknown flow, listing the available ids.
+ */
+export function selectRuntimeFlows<T extends RuntimeFlowSpec>(
+  available: readonly T[],
+  requested: readonly string[]
+): { selected: T[]; filtered: boolean } {
+  if (requested.length === 0) return { selected: [...available], filtered: false };
+
+  const chosen = new Set<T>();
+  for (const name of requested) {
+    const matches = available.filter((flow) => flowMatches(flow, name));
+    if (matches.length === 0) {
+      const known =
+        available.length > 0
+          ? `Available flows: ${available.map((flow) => flow.id).join(", ")}.`
+          : "No flows are configured yet.";
+      throw new Error(`Unknown runtime flow "${name}". ${known} Run with --list-flows to see them.`);
+    }
+    for (const flow of matches) chosen.add(flow);
+  }
+  const selected = available.filter((flow) => chosen.has(flow));
+  return { selected, filtered: selected.length < available.length };
+}
+
 export interface ProofRunController {
   runId: string;
   runDir: string;
@@ -272,6 +370,7 @@ export interface ProofRunController {
     doorsReasons?: string[];
     flowDiagram?: string;
     summary?: string;
+    filteredFlows?: string[];
   }) => {
     bundle: ProofBundle;
     proofJsonPath: string;
@@ -492,6 +591,7 @@ export function createProofRun(
         ...(meta.doorsStatus ? { doorsStatus: meta.doorsStatus } : {}),
         ...(meta.doorsReasons && meta.doorsReasons.length > 0 ? { doorsReasons: meta.doorsReasons } : {}),
         ...(meta.flowDiagram !== undefined ? { flowDiagram: meta.flowDiagram } : {}),
+        ...(meta.filteredFlows && meta.filteredFlows.length > 0 ? { filteredFlows: meta.filteredFlows } : {}),
         ...(meta.summary ? { summary: meta.summary } : {}),
         checks,
         artifacts,

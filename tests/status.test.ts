@@ -65,7 +65,13 @@ const FEATURE_BRANCH = { branch: "feat/discount", baseRef: "main" };
 
 function writeProof(
   rootDir: string,
-  bundle: { overallStatus: "PASS" | "FAIL"; timestamp: string; checkStatus?: "PASS" | "FAIL"; fingerprint?: string }
+  bundle: {
+    overallStatus: "PASS" | "FAIL";
+    timestamp: string;
+    checkStatus?: "PASS" | "FAIL";
+    fingerprint?: string;
+    filteredFlows?: unknown;
+  }
 ): string {
   const latestDir = path.join(rootDir, ".verify", "artifacts", "latest");
   fs.mkdirSync(latestDir, { recursive: true });
@@ -78,6 +84,7 @@ function writeProof(
       repoName: "demo",
       overallStatus: bundle.overallStatus,
       ...(bundle.fingerprint ? { workTreeFingerprint: bundle.fingerprint } : {}),
+      ...(bundle.filteredFlows !== undefined ? { filteredFlows: bundle.filteredFlows } : {}),
       checks: [{ id: "c1", name: "Flow", kind: "runtime", status: bundle.checkStatus ?? bundle.overallStatus }],
       artifacts: [],
     })
@@ -215,6 +222,22 @@ describe("classifyRepoStatus", () => {
     expect(detachedReady.stage).toBe("ready-for-pr");
     expect(detachedReady.nextStep).toMatch(/feature branch/i);
     expect(detachedReady.nextStep).not.toMatch(/push this detached head/i);
+  });
+
+  it("keeps a partial (flow-filtered) proof in needs-verify even with a PASS grade", () => {
+    for (const grade of [null, "PASS", "CHANGES_REQUIRED"] as const) {
+      for (const git of [{ ...FEATURE_BRANCH, commitsAhead: 1 }, { ...FEATURE_BRANCH, uncommittedFiles: 1 }]) {
+        const partial = classifyRepoStatus(
+          makeFacts({ git, proof: { state: "partial", timestamp: "2026-12-10T10:00:00.000Z", grade } })
+        );
+        expect(partial.stage).toBe("needs-verify");
+        expect(partial.nextStep).toMatch(/pb-verify/);
+        expect(partial.nextStep).toMatch(/verify:runtime/);
+        expect(partial.nextStep).toMatch(/without `--flow`/);
+        expect(partial.thread.action).toBe("stay");
+        expect(partial.signals.some((s) => /only ran filtered flows/i.test(s) && /pb-grade/.test(s))).toBe(true);
+      }
+    }
   });
 
   it("warns about one-way doors whenever changed files are HUMAN_REVIEW_REQUIRED", () => {
@@ -455,6 +478,29 @@ describe("readProofFacts", () => {
 
     fs.unlinkSync(path.join(latestDir, "proof.md"));
     expect(readProofFacts(dir, fingerprint).state).toBe("missing");
+  });
+
+  it("reports a flow-filtered passing proof as partial and ignores any grade beside it", () => {
+    const dir = makeTempDir();
+    const timestamp = "2026-12-10T10:00:00.000Z";
+    const fingerprint = "a".repeat(64);
+    const latestDir = writeProof(dir, { overallStatus: "PASS", timestamp, fingerprint, filteredFlows: ["checkout"] });
+    const gradePath = path.join(latestDir, "grade.json");
+    fs.writeFileSync(gradePath, JSON.stringify({ verdict: "PASS" }));
+    const after = new Date(Date.parse(timestamp) + 60_000);
+    fs.utimesSync(gradePath, after, after);
+
+    expect(readProofFacts(dir, fingerprint)).toEqual({ state: "partial", timestamp, grade: null });
+    expect(readProofFacts(dir, "b".repeat(64)).state).toBe("stale");
+
+    writeProof(dir, { overallStatus: "FAIL", timestamp, fingerprint, filteredFlows: ["checkout"] });
+    expect(readProofFacts(dir, fingerprint).state).toBe("failing");
+
+    writeProof(dir, { overallStatus: "PASS", timestamp, filteredFlows: ["checkout"] });
+    expect(readProofFacts(dir, fingerprint).state).toBe("unfingerprinted");
+
+    writeProof(dir, { overallStatus: "PASS", timestamp, fingerprint, filteredFlows: [] });
+    expect(readProofFacts(dir, fingerprint).state).toBe("invalid");
   });
 
   it("only counts a grade written after the proof it sits beside", () => {

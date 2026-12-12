@@ -1,6 +1,7 @@
 export * from "./core/boundaries.js";
 export * from "./core/comments.js";
 export * from "./core/doors.js";
+export * from "./core/env-guard.js";
 export * from "./core/feature-map.js";
 export * from "./core/glob.js";
 export * from "./core/proof.js";

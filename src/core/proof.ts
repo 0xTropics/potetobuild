@@ -32,6 +32,7 @@ export interface ProofBundle {
   doorsStatus?: "TWO_WAY_DOOR" | "HUMAN_REVIEW_REQUIRED";
   doorsReasons?: string[];
   flowDiagram?: string;
+  filteredFlows?: string[];
   checks: ProofCheckResult[];
   artifacts: ProofArtifact[];
   summary?: string;
@@ -92,6 +93,18 @@ export function validateProofBundle(bundle: unknown, runDir: string): string[] {
       errors.push("Proof bundle 'flowDiagram' must be a non-empty string.");
     } else if (b.flowDiagram.includes("```")) {
       errors.push("Proof bundle 'flowDiagram' must not contain triple backticks.");
+    }
+  }
+  if (b.filteredFlows !== undefined) {
+    if (!Array.isArray(b.filteredFlows) || b.filteredFlows.length === 0) {
+      errors.push("Proof bundle 'filteredFlows' must be a non-empty array of non-empty strings when present.");
+    } else {
+      for (let i = 0; i < b.filteredFlows.length; i++) {
+        const flow: unknown = b.filteredFlows[i];
+        if (typeof flow !== "string" || flow.trim().length === 0) {
+          errors.push(`filteredFlows[${i}] must be a non-empty string.`);
+        }
+      }
     }
   }
 
@@ -191,14 +204,25 @@ function encodeMarkdownAssetPath(relPath: string): string {
     .join("/");
 }
 
+function describeFilteredFlows(flows: readonly string[]): string {
+  return flows.map(sanitizeInlineMarkdown).join(", ");
+}
+
 /**
- * Derive a plain-English merge verdict and review guidance from a validated ProofBundle.
+ * Derive a plain-English merge verdict and review guidance from a validated ProofBundle. A run filtered to
+ * some flows (`filteredFlows`) is never reported as safe to merge.
  */
 export function describeHumanVerdict(bundle: ProofBundle): HumanProofVerdict {
   if (bundle.overallStatus === "FAIL") {
     return {
       headline: "DO NOT MERGE — Verification failed",
       guidance: "One or more required checks failed. Review Checks and Visual Proof below before proceeding.",
+    };
+  }
+  if (bundle.filteredFlows && bundle.filteredFlows.length > 0) {
+    return {
+      headline: `PARTIAL RUN — Filtered to: ${describeFilteredFlows(bundle.filteredFlows)}`,
+      guidance: "Only the listed flows ran. Run full verify:runtime (without --flow) before pb-grade or PR.",
     };
   }
   if (bundle.doorsStatus === "HUMAN_REVIEW_REQUIRED") {
@@ -250,6 +274,9 @@ export function renderProofMarkdown(bundle: ProofBundle): string {
     `- **Repo:** ${sanitizeInlineMarkdown(bundle.repoName)}`,
     `- **Run ID:** ${sanitizeInlineMarkdown(bundle.runId)}`,
     `- **Timestamp:** ${sanitizeInlineMarkdown(bundle.timestamp)}`,
+    ...(bundle.filteredFlows && bundle.filteredFlows.length > 0
+      ? [`- **Filtered Flows:** ${describeFilteredFlows(bundle.filteredFlows)}`]
+      : []),
     ...(bundle.doorsStatus ? [`- **Door Classification:** ${bundle.doorsStatus}`] : []),
   ];
 

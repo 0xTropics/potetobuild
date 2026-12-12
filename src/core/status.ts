@@ -35,7 +35,7 @@ export interface RepoGitFacts {
   tipOnBaseMainline: boolean;
 }
 
-export type ProofState = "missing" | "invalid" | "failing" | "unfingerprinted" | "stale" | "passing";
+export type ProofState = "missing" | "invalid" | "failing" | "partial" | "unfingerprinted" | "stale" | "passing";
 export type GradeVerdict = "PASS" | "CHANGES_REQUIRED";
 
 export interface ProofFacts {
@@ -134,7 +134,8 @@ function readGradeVerdict(latestDir: string, proofTimeMs: number): GradeVerdict 
  * describes the current files: the `workTreeFingerprint` it recorded must equal `workTreeFingerprint`, the
  * fingerprint of the work tree as it is now (null when it cannot be computed). Also read the grade recorded
  * beside the proof; a grade not written after the Proof Bundle's timestamp belongs to an older proof and is
- * ignored.
+ * ignored. A passing, current proof that ran only some flows (`filteredFlows`) is `partial`, and any grade
+ * beside it is ignored.
  */
 export function readProofFacts(rootDir: string, workTreeFingerprint: string | null): ProofFacts {
   const latestDir = path.join(path.resolve(rootDir), LATEST_PROOF_DIR);
@@ -143,7 +144,7 @@ export function readProofFacts(rootDir: string, workTreeFingerprint: string | nu
     return { state: "missing", grade: null };
   }
 
-  let bundle: { overallStatus?: unknown; timestamp?: unknown; workTreeFingerprint?: unknown };
+  let bundle: { overallStatus?: unknown; timestamp?: unknown; workTreeFingerprint?: unknown; filteredFlows?: unknown };
   try {
     bundle = JSON.parse(fs.readFileSync(proofJsonPath, "utf8")) as typeof bundle;
   } catch {
@@ -167,6 +168,9 @@ export function readProofFacts(rootDir: string, workTreeFingerprint: string | nu
   }
   if (bundle.workTreeFingerprint !== workTreeFingerprint) {
     return { state: "stale", timestamp, grade };
+  }
+  if (Array.isArray(bundle.filteredFlows) && bundle.filteredFlows.length > 0) {
+    return { state: "partial", timestamp, grade: null };
   }
   return { state: "passing", timestamp, grade };
 }
@@ -218,6 +222,11 @@ function describeProof(proof: ProofFacts): string[] {
       break;
     case "failing":
       signals.push(`The latest Proof Bundle (${proofPath}) is failing.`);
+      break;
+    case "partial":
+      signals.push(
+        `Latest Proof Bundle (${proofPath}) only ran filtered flows; run full verify:runtime before pb-grade.`
+      );
       break;
     case "unfingerprinted":
       signals.push(
@@ -357,6 +366,16 @@ function classifyBootstrapped(facts: RepoStatusFacts): Omit<RepoStatus, "signals
           ? `Fast-forward ${defaultLabel} to \`${git.baseRef ?? "its remote"}\` (\`git pull --ff-only\`), then start the next task on a new branch.`
           : `Pick the next task and start it on a new branch off ${defaultLabel}.`,
       thread: { action: "fresh", detail: "use one new thread and branch per task." },
+    };
+  }
+
+  if (proof.state === "partial") {
+    return {
+      stage: "needs-verify",
+      summary: "The latest Proof Bundle passed but ran only some runtime flows, so it does not cover the whole change.",
+      nextStep:
+        "Run full `pb-verify` (`npm run verify:runtime` without `--flow`, then check `.verify/artifacts/latest/proof.md`) before `pb-grade`.",
+      thread: { action: "stay", detail: "the thread that built the change should verify it." },
     };
   }
 

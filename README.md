@@ -40,11 +40,13 @@ When set up in a repository, `potetobuild` adds concrete guardrails that run aut
 - **Automatic code hygiene (`potetobuild/eslint` & optional `knip`):** Blocks fragile timing workarounds in product code, rejects excuse or stale filler comments, stops agents from muting warnings without an explicit constraint reason, and catches unused files or leftover code before agents copy them.
 - **Plain-English feature map (`.verify/feature-map.md`):** Lists what your app actually does from a user's point of view — how someone clicks to each feature and what must happen for it to count as working — so both you and your AI share clear names instead of guessing.
 - **Human-first Visual Proof Bundle (`.verify/runtime.mjs` -> `.verify/artifacts/latest/proof.md`):** Starts your app or tool, exercises real user flows (such as clicking through pages in a real browser or running commands), shuts everything down cleanly, and writes a saved summary (`proof.md`) that opens with a plain-English merge verdict, flagged high-impact areas, inline screenshots, and an optional user-flow diagram.
+- **Never test against production (`assertSafeRuntimeEnv`):** The proof runner refuses to start if your environment holds a live payment key (such as `sk_live_...`) or a database or backend URL that points at a hosted service instead of your machine. The error names the variable but never prints its value.
+- **Quick single-flow runs that don't count as done (`--flow`):** While building, your agent can re-run just one flow (`npm run verify:runtime -- --flow checkout`). That proof is marked `PARTIAL RUN`, and the repo is not treated as verified until a full run passes.
 - **"Stop and ask me" safety pauses (`.verify/one-way-doors.yml` + GitHub workflow):** Watches for changes that are risky or hard to reverse — authentication, payments/billing, database changes, package lockfiles, or deploy workflows — and blocks merging on GitHub until a human explicitly adds the `one-way-door-approved` label.
 
-### The 6 on-demand agent commands
+### The 8 on-demand agent commands
 
-Instead of forcing heavy background prompts onto every small edit, `potetobuild` provides six opt-in skills (`skills/`). They stay completely out of the way until you ask your agent to run one:
+Instead of forcing heavy background prompts onto every small edit, `potetobuild` provides eight opt-in skills (`skills/`). They stay completely out of the way until you ask your agent to run one:
 
 | Command | When you use it | What your agent does for you |
 | --- | --- | --- |
@@ -54,8 +56,10 @@ Instead of forcing heavy background prompts onto every small edit, `potetobuild`
 | `pb-ratchet` | Whenever you catch a bug or mistake | Turns your feedback into a permanent rule or check, proves the new check catches the bug, and sweeps matching shortcuts out of the codebase |
 | `pb-no-comments` | To tidy up after fast iteration | Removes stale narration or excuse comments and fixes any shortcuts those comments were hiding |
 | `pb-guide` | Whenever you are unsure what to do next | Runs `potetobuild status`, explains in plain English where the repo stands, names the one next step, says whether to stay in this thread or open a fresh one, and drafts the prompt for that next thread |
+| `pb-execute` | To build a new project from a written spec (greenfield) | Asks all its questions upfront, splits the spec into small ordered PRs, builds each one in its own worktree with tests, a full `pb-verify`, and `pb-grade`, and stops only for your decisions, risky-file approvals, and merges |
+| `pb-fix` | To fix bugs or work through a task list on an existing project (brownfield) | Splits bug reports, screenshots, or task lists into items, reproduces each bug with a failing test first, fixes it at the root, locks it in with `pb-ratchet`, verifies and grades it, and gives you one summary table of PRs to approve |
 
-Each of the first five skills ends with a short "What's next" note pointing at the following step, so you are never left guessing after a command finishes.
+Every skill except `pb-guide` ends with a short "What's next" note pointing at the following step, so you are never left guessing after a command finishes. `pb-execute` and `pb-fix` never merge or deploy without you.
 
 ---
 
@@ -65,7 +69,7 @@ If you prefer not to write boundary rules or test harnesses by hand, install the
 
 ### One-time machine setup
 
-Clone and build `potetobuild`, then install its 6 opt-in skills across Claude, Antigravity, and Cursor:
+Clone and build `potetobuild`, then install its 8 opt-in skills across Claude, Antigravity, and Cursor:
 
 ```bash
 git clone https://github.com/0xTropics/potetobuild.git
@@ -79,9 +83,9 @@ node dist/cli/index.js install-skills --target all
 
 ### Option A: Greenfield setup (brand-new project)
 
-Do not run `pb-bootstrap` on a completely empty directory — wait until a minimal runnable skeleton exists so strict boundaries and `.verify/runtime.mjs` immediately validate real code instead of placeholders.
+For a brand-new app, write your spec first and let `pb-execute` build it step by step in isolated worktree PRs — bootstrapping the repo in Slice 1 and pausing only when a decision, risky approval, or merge needs you.
 
-1. **Create the repository and connect GitHub:** create an empty local repo with an empty initial commit and push `main` so your framework scaffolder still sees an empty folder while GitHub Actions has a base branch to compare PRs against:
+1. **Create the repository and connect GitHub:** create an empty local repo with an empty initial commit and push `main` so Slice 1 can scaffold cleanly while GitHub Actions already has a `main` branch to compare PRs against:
 
 ```bash
 git init -b main
@@ -90,14 +94,34 @@ git commit --allow-empty -m "Initial commit"
 git push -u origin main
 ```
 
-2. **Brainstorm and save your spec (fresh thread):** define the product goals, target users, tech stack, 3–5 core user flows, folder boundaries (e.g., `src/client`, `src/server`, `src/shared`), and any high-risk areas (auth, payments, database schema, deploys). Save this concisely (for example in `docs/spec.md`).
-3. **Scaffold a minimal walking skeleton (commit and push to `main`):** initialize your framework (Next.js / TypeScript / ESLint 9 / tests / optional `knip` and Playwright), install `potetobuild` (`npm install -D github:0xTropics/potetobuild`), create your top-level layer folders, and verify one minimal working route or page runs.
-4. **Run `pb-bootstrap` on PR #1 (fresh thread on a branch):** create a branch (for example `chore/potetobuild-bootstrap`) and tell your agent:
+2. **Create `docs/PRD.md` using the PRD template (fresh thread):** give an agent [`templates/PRD.md`](templates/PRD.md) (bundled with `potetobuild`) so it interviews you and writes a complete spec without guessing scope. Commit and push `docs/PRD.md` to `main`.
 
-> Run `pb-bootstrap` on this repo.
+> Read `templates/PRD.md` from `potetobuild`. Interview me in one short question batch, fill out every section without inventing scope I didn't approve, and save the finished spec to `docs/PRD.md` (with Open Questions set to `None — all resolved.`).
 
-Your agent inspects the skeleton, configures `.verify/boundaries.json`, `.verify/one-way-doors.yml`, CI workflows, `.verify/feature-map.md`, and `.verify/runtime.mjs` (producing `.verify/artifacts/latest/proof.md`), and verifies everything passes.
-5. **Review and merge PR #1:** open `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md` to confirm they match what you care about. Open the PR on GitHub — CI will flag it as needing human review (because it adds workflow and package configs); add the `one-way-door-approved` label once satisfied, wait for green checks, and merge.
+   What `pb-execute` expects in `docs/PRD.md`:
+   - **Goals & Out of Scope:** clear v1 deliverables plus explicit non-goals so agents do not invent features.
+   - **Folder Boundaries & Stack:** top-level directories (client vs. services vs. database) so Slice 1 can wire `.verify/boundaries.json`.
+   - **Core User Flows (`Reach` & `Proof`):** 3–6 flows with IDs so `.verify/feature-map.md` and `--flow <id>` checks map cleanly.
+   - **One-Way Doors & Test Isolation:** billing, auth, migrations, and deploy paths, plus local fixture/DB test assumptions for `assertSafeRuntimeEnv()`.
+   - **Ordered Vertical PR Slices:** starting with Slice 1 (minimal runnable skeleton + `pb-bootstrap`), with parallel-safe slices marked only where files do not overlap.
+
+3. **Kick off the outer loop (`pb-execute`):** open an orchestrator thread on the repo and say:
+
+> Run `pb-execute` on `docs/PRD.md`.
+
+   From there, `pb-execute` asks any remaining clarifying questions upfront, scaffolds Slice 1 (`pb-bootstrap`) first, works through the ordered slices in isolated worktrees (TDD, `--flow` iteration, full `pb-verify`, independent `pb-grade`), and pings you only for decisions, `one-way-door-approved` labels, and PR merge approvals.
+
+<details>
+<summary>Manual greenfield setup (one step at a time)</summary>
+
+Do not run `pb-bootstrap` on a completely empty directory — wait until a minimal runnable skeleton exists so strict boundaries and `.verify/runtime.mjs` immediately validate real code instead of placeholders.
+
+1. Initialize the repo with an empty commit pushed to `main` (see step 1 above) and save your spec in `docs/PRD.md`.
+2. Scaffold a minimal walking skeleton on `main` (framework, TypeScript, ESLint 9, test runner, `npm install -D github:0xTropics/potetobuild`, top-level layer folders, and one minimal working route).
+3. Branch off `main` (e.g. `chore/potetobuild-bootstrap`) and run `Run pb-bootstrap on this repo`.
+4. Inspect `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md`, open the PR, add `one-way-door-approved`, and merge.
+
+</details>
 
 ### Option B: Brownfield setup (existing project)
 
@@ -124,11 +148,13 @@ Your agent will inspect the existing codebase and handle setup cleanly without b
 
 Once bootstrapped, use the same lean loop for every feature or bug fix (one fresh thread + branch per task). If you lose track of where you are, run `pb-guide` (or `npx potetobuild status`) and it tells you which of these steps is next:
 
-1. **Build normally** on a new branch off your default branch (updating `.verify/feature-map.md` and `.verify/runtime.mjs` whenever user flows change).
-2. **Run `pb-verify`** when finished, then inspect `.verify/artifacts/latest/proof.md` (verdict banner, flagged doors, inline screenshots, and user-flow diagram).
+1. **Build normally** on a new branch off your default branch (updating `.verify/feature-map.md` and `.verify/runtime.mjs` whenever user flows change). While iterating, `npm run verify:runtime -- --flow <id>` re-runs one flow; that proof is `partial` and does not count as verified.
+2. **Run `pb-verify`** when finished (a full, unfiltered run), then inspect `.verify/artifacts/latest/proof.md` (verdict banner, flagged doors, inline screenshots, and user-flow diagram).
 3. **Run `pb-grade`** for an independent cross-model review with zero builder memory; fix any real findings. The verdict is recorded in `.verify/artifacts/latest/grade.json` so `potetobuild status` knows the change was reviewed.
 4. **Run `pb-ratchet` (and `pb-no-comments`)** whenever you or a reviewer catch a repeatable bug or leftover workaround so it becomes a permanent check.
 5. **Open the PR on GitHub:** routine reversible changes pass CI automatically; high-impact changes pause until you add `one-way-door-approved`.
+
+To hand off a whole spec or a batch of bugs instead of one task at a time, run `pb-execute` (greenfield: builds a PRD as ordered, verified PRs) or `pb-fix` (brownfield: reproduces, fixes, and verifies each bug or task). Both follow the same loop for every PR and stop for your approval before each merge.
 
 <details>
 <summary>Manual CLI setup (for developers)</summary>
@@ -153,11 +179,13 @@ To be clear about current boundaries and scope:
 - **What `potetobuild` delivers today (the inner-loop trust foundation):**
   - Enforced module boundaries, raw-timer/hook footgun rules, excuse-comment elimination, optional `knip` dead-code detection (`verify:static`), a `<= 120`-line `AGENTS.md` cap, user-perspective Feature Maps, human-first Visual Proof Bundles (plain-English merge verdict, flagged door reasons, inline screenshots, and optional user-flow diagrams), and the `pb-ratchet` loop — directly implementing Layers 1–4 of poteto's talk.
   - Added guardrails for solo or less-technical owners: one-way-door PR checks (with `one-way-door-approved` gating in GitHub Actions) and fresh cross-model grading (`pb-grade`).
-- **What is not built in `v0.3.x`:**
-  - **Formal verification & UI fuzzing:** poteto's talk mentions experimenting with TLA+, Lean, and Bombadil UI property fuzzing; `potetobuild` focuses on deterministic lint, dead-code, boundary, test, and scripted runtime checks.
-  - **Autonomous merge factory & CI runtime uploads:** poteto explicitly notes that auto-fuzzing every release, auto-opening fix PRs, and auto-merging only come *after* the inner loop stops generating slop. `potetobuild` stops at verification and PR gating; its starter CI workflow runs one-way-door classification and `verify:static` (not `verify:runtime` or screenshot uploads).
+  - Outer-loop orchestration that keeps the owner in charge: `pb-execute` builds a greenfield PRD as ordered, verified PR slices in isolated worktrees, and `pb-fix` turns brownfield bug reports, screenshots, and task lists into reproduced, ratcheted, verified PRs. Both require a full unfiltered `pb-verify` and a `pb-grade` per PR and never merge without the owner.
+  - Runtime isolation and partial-proof gating: `assertSafeRuntimeEnv` stops `.verify/runtime.mjs` before it touches live payment keys or hosted databases, and `--flow` runs are recorded as `partial` so `status` stays at `needs-verify` until a full run passes. potetobuild's own `verify:runtime` runs 10 red-to-green proofs, including both of these.
+- **What is not built in `v0.4.x`:**
+  - **Formal verification & UI fuzzing:** poteto's talk mentions experimenting with TLA+, Lean, and Bombadil UI property fuzzing; these stay out of scope, and `potetobuild` focuses on deterministic lint, dead-code, boundary, test, and scripted runtime checks.
+  - **Autonomous merging & CI runtime uploads:** `pb-execute` and `pb-fix` open PRs, but merging and deploying always wait for the owner, and nothing auto-fuzzes releases. The starter CI workflow runs one-way-door classification and `verify:static` (not `verify:runtime` or screenshot uploads).
   - **Dedicated interactive `state-chart` skill & skill eval harness:** `proof.md` can render a Mermaid `flowDiagram`, while a standalone `state-chart` skill and automated skill-eval harness are not included yet.
-  - **Stack & harness assumptions:** built around TypeScript/JavaScript + npm + ESLint 9 flat config. All CLI checks and five skills (`pb-bootstrap`, `pb-verify`, `pb-ratchet`, `pb-no-comments`, `pb-guide`) work across any harness, while `pb-grade` currently dispatches T3 Code's `delegate_task` tool.
+  - **Stack & harness assumptions:** built around TypeScript/JavaScript + npm + ESLint 9 flat config. All CLI checks and five skills (`pb-bootstrap`, `pb-verify`, `pb-ratchet`, `pb-no-comments`, `pb-guide`) work across any harness, while `pb-grade` currently dispatches T3 Code's `delegate_task` tool and `pb-execute` / `pb-fix` rely on T3 Code's worktree-thread, delegate, and pull-request tools.
 
 ---
 
@@ -216,6 +244,12 @@ To be clear about current boundaries and scope:
   - `startManagedProcess`: spawns commands in a detached process group on POSIX, streams stdout/stderr to a log file, merges `options.env` onto `process.env` (deleting keys set to `undefined`), and supports `inheritEnv: false` for a clean `{}` environment.
   - `stopManagedProcess`: sends `SIGTERM` to the full process group, waits `graceMs`, and escalates to `SIGKILL` if still alive.
   - `waitForHttpReady` and `waitForLogPattern`: poll readiness with timeouts.
+- **Runtime isolation guard** (`src/core/env-guard.ts`, re-exported from `potetobuild/verify`):
+  - `checkRuntimeEnv(env, options)` flags live payment keys (`sk_live_`, `pk_live_`, `rk_live_`, `whsec_live_`), database URL keys (`DATABASE_URL`, `DIRECT_URL`, `POSTGRES_*`, `MONGODB_URI`, `REDIS_URL`) and hosted-backend keys (`SUPABASE_URL`, `CONVEX_URL`, `UPSTASH_REDIS_REST_URL`, and others) that are not local, and any other `*_URL` that points at a known hosted database domain. Local hosts, `.localhost`, Unix socket paths (`?host=/tmp`), `file:`, `:memory:`, and `allowedHosts` pass.
+  - `assertSafeRuntimeEnv(env, options)` throws with each variable name and reason, never the value or credentials. The starter `.verify/runtime.mjs` from `init` calls it before running any flow.
+- **Flow filtering**:
+  - `parseRuntimeArgs(argv)` reads `--flow <id>`, `--flow=<id>`, comma-separated or repeated values, and `--list-flows`; `selectRuntimeFlows(flows, requested)` matches by `id`, `name`, or slugified `name` (case-insensitive), keeps the declared order, reports whether the run is `filtered`, and throws on an unknown flow with the list of available ids.
+  - `finalize({ filteredFlows })` records the flows that ran; `proof.md` then shows a `PARTIAL RUN — Filtered to: ...` verdict and a `Filtered Flows` line instead of `SAFE TO MERGE` or `CHECKS PASSED`. The starter `.verify/runtime.mjs` supports `--flow` and `--list-flows`.
 - **Visual Proof Bundles**:
   - `createProofRun(baseArtifactsDir, repoName, runLabel)` creates a timestamped run directory under `.verify/artifacts/<timestamp>/`, records `saveArtifact(...)` entries and checks with `CheckStatus` (`"PASS" | "FAIL" | "SKIPPED"`), writes `proof.json` and `proof.md` (`renderProofMarkdown`), validates everything with `validateProofBundle`, and updates `.verify/artifacts/latest/`. Inside a git work tree, `finalize` also records `workTreeFingerprint` (`computeWorkTreeFingerprint`): a hash of the path and content of every tracked or untracked, non-ignored file, which `potetobuild status` uses to tell whether the files changed after the proof.
   - `describeHumanVerdict(bundle)` derives a plain-English callout at the top of `proof.md` (`SAFE TO MERGE`, `NEEDS YOUR REVIEW`, `PASS WITH SKIPPED CHECKS`, `CHECKS PASSED`, or `DO NOT MERGE`) alongside indented `doorsReasons` items beneath `Door Classification` when set.
@@ -232,7 +266,7 @@ To be clear about current boundaries and scope:
 #### 6. Dead-Code Integration (`knip`) & Skill Installer (`src/cli/index.ts`, `src/core/skills.ts`)
 - **`knip` detection in `potetobuild init`**: when `knip` is listed in `dependencies`/`devDependencies` and neither `check:deadcode` nor `knip` exists in `scripts`, `init` adds `"check:deadcode": "knip"` and wires it into `verify:static` (or reuses an existing `knip` / `check:deadcode` script). Otherwise it leaves `verify:static` unbroken and emits an optional `knip` install note. `potetobuild` itself enables `knip` via `knip.json` and `npm run check:deadcode`.
 - **Next.js `typecheck` hygiene in `potetobuild init`**: on the `nextjs` stack, a missing or plain `tsc --noEmit` `typecheck` (or `type-check`) script becomes `next typegen && tsc --noEmit`, so a fresh CI checkout regenerates the gitignored `next-env.d.ts` before `tsc` runs and static asset imports (`@assets/...`) still typecheck. Any other custom script is left untouched and `init` prints a note suggesting the `next typegen &&` prefix; `next typegen` needs Next.js 15.5+, so repos whose `next` range starts below 15.5 (for example `15.2.3` or `>=14 <15`) keep their script and only get a note.
-- **`installSkills`**: validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`.
+- **`installSkills`**: validates each `skills/<name>/SKILL.md` (requiring `disable-model-invocation: true`) and creates (or dry-runs / uninstalls) symlinks under `--target` targets: `~/.claude/skills` (`claude`), `~/.gemini/config/skills` (`antigravity`), `~/.cursor/skills` (`cursor`), or `all`. With all 8 skills, `--target all` creates 24 symlinks.
 
 #### 7. Workflow Stage Report (`potetobuild status`, `src/core/status.ts`)
 - `potetobuild status [dir] [--base <ref>] [--json]` reads git and file state (no network, no writes) for the repository that contains `dir` (so it also works from a subdirectory) and reports exactly one stage, the signals it observed, one next step, and whether to stay in the current thread or open a fresh one:
@@ -243,7 +277,7 @@ To be clear about current boundaries and scope:
 | `spec-only` | `docs/PRD.md` or `docs/spec.md` exists, no `package.json` |
 | `needs-bootstrap` | Project files exist, no `.verify/` config (leftover `.verify/artifacts/` alone does not count) |
 | `ready-for-task` | Bootstrapped, clean, nothing ahead of the base branch |
-| `needs-verify` | Uncommitted files or commits ahead of base, and the latest Proof Bundle is missing, invalid, failing, or was written for different file contents |
+| `needs-verify` | Uncommitted files or commits ahead of base, and the latest Proof Bundle is missing, invalid, failing, `partial` (ran only `--flow`-filtered flows), or was written for different file contents |
 | `needs-grade` | The latest Proof Bundle passes and the work tree is unchanged since it was written, but no `PASS` grade written after that proof is recorded |
 | `ready-for-pr` | Passing fresh proof plus `{"verdict": "PASS"}` in `.verify/artifacts/latest/grade.json` |
 | `merged-cleanup` | A clean non-default branch whose work is provably in the base branch (see below) |
@@ -281,4 +315,4 @@ Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED
 npm run verify
 ```
 
-This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries` with `--strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app and executes 8 red-to-green mutation proofs (including headless Chromium checks) and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md` (`.verify/artifacts/` is gitignored).
+This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries` with `--strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app and executes 10 red-to-green proofs (including headless Chromium checks, the runtime env guard, and `--flow` partial-proof gating against a temp git repo) and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md` (`.verify/artifacts/` is gitignored).

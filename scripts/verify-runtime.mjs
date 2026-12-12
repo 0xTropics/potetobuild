@@ -8,7 +8,10 @@ import { chromium } from "playwright";
 import tseslint from "typescript-eslint";
 import { createPotetoBuildConfig } from "../dist/eslint/index.js";
 import {
+  assertSafeRuntimeEnv,
   createProofRun,
+  parseRuntimeArgs,
+  selectRuntimeFlows,
   startManagedProcess,
   stopManagedProcess,
   waitForHttpReady,
@@ -532,7 +535,16 @@ document.getElementById("clear-discount").addEventListener("click", () => {
     );
     assert.equal(installRes.status, 0, `install-skills failed: ${installRes.stderr}`);
 
-    const skillNames = ["pb-bootstrap", "pb-verify", "pb-grade", "pb-ratchet", "pb-no-comments", "pb-guide"];
+    const skillNames = [
+      "pb-bootstrap",
+      "pb-execute",
+      "pb-fix",
+      "pb-grade",
+      "pb-guide",
+      "pb-no-comments",
+      "pb-ratchet",
+      "pb-verify",
+    ];
     for (const targetBase of [
       path.join(tmpHome, ".claude", "skills"),
       path.join(tmpHome, ".gemini", "config", "skills"),
@@ -805,6 +817,117 @@ document.getElementById("clear-discount").addEventListener("click", () => {
         "status walked empty-repo -> spec-only -> needs-bootstrap -> ready-for-task -> needs-grade -> ready-for-pr -> merged-cleanup; init set typecheck to next typegen && tsc --noEmit",
     });
 
+    const liveEnv = {
+      STRIPE_SECRET_KEY: "sk_live_secretvalue_do_not_leak",
+      DATABASE_URL: "postgres://user:supersecret@db.xyz.supabase.co:5432/postgres",
+    };
+    let envGuardError = null;
+    try {
+      assertSafeRuntimeEnv(liveEnv);
+    } catch (err) {
+      envGuardError = err instanceof Error ? err : new Error(String(err));
+    }
+    assert.ok(envGuardError, "assertSafeRuntimeEnv must throw on a live Stripe key and a hosted database URL");
+    assert.match(envGuardError.message, /STRIPE_SECRET_KEY: value is a live payment key/);
+    assert.match(envGuardError.message, /DATABASE_URL: /);
+    assert.ok(
+      !envGuardError.message.includes("secretvalue_do_not_leak"),
+      "assertSafeRuntimeEnv must not echo the live key value"
+    );
+    assert.ok(
+      !envGuardError.message.includes("supersecret"),
+      "assertSafeRuntimeEnv must not echo database credentials"
+    );
+    assert.doesNotThrow(
+      () =>
+        assertSafeRuntimeEnv({ DATABASE_URL: "postgres:///ultrakraken?host=/tmp", STRIPE_SECRET_KEY: "sk_test_safe" }),
+      "assertSafeRuntimeEnv must accept a local socket database and a test-mode key"
+    );
+    proofRun.addCheck({
+      id: "proof-9-runtime-env-guard",
+      name: "Runtime production-isolation guard (assertSafeRuntimeEnv)",
+      kind: "mutation",
+      status: "PASS",
+      redObserved:
+        "assertSafeRuntimeEnv threw on sk_live_ STRIPE_SECRET_KEY and hosted DATABASE_URL, naming both keys without echoing values or credentials",
+      greenObserved: "assertSafeRuntimeEnv accepted postgres:///ultrakraken?host=/tmp and an sk_test_ key",
+    });
+
+    const flowRepo = path.join(tmpWorkspace, "flow-git-app");
+    fs.mkdirSync(flowRepo, { recursive: true });
+    const flowGit = (...gitArgs) => execFileSync("git", gitArgs, { cwd: flowRepo, stdio: "ignore" });
+    const readFlowStatus = () => {
+      const res = runCliSubprocess(["status", flowRepo, "--json"], REPO_ROOT);
+      assert.equal(res.status, 0, `status --json failed: ${res.stderr}`);
+      return JSON.parse(res.stdout);
+    };
+    flowGit("init", "-b", "main");
+    flowGit("config", "user.name", "Test");
+    flowGit("config", "user.email", "test@example.com");
+    fs.writeFileSync(
+      path.join(flowRepo, "package.json"),
+      JSON.stringify({ name: "flow-app", devDependencies: { potetobuild: "0.4.0" }, scripts: {} }),
+      "utf8"
+    );
+    const initFlowRepo = runCliSubprocess(["init", flowRepo, "--stack", "nextjs"], REPO_ROOT);
+    assert.equal(initFlowRepo.status, 0, `init flow repo failed: ${initFlowRepo.stderr}`);
+    flowGit("add", "-A");
+    flowGit("commit", "-m", "bootstrap");
+    flowGit("checkout", "-b", "feat/checkout-flow");
+    const flowFile = path.join(flowRepo, "src", "checkout.ts");
+    fs.mkdirSync(path.dirname(flowFile), { recursive: true });
+    fs.writeFileSync(flowFile, "export const discount = 20;\n", "utf8");
+
+    const runtimeFlows = [
+      { id: "checkout", name: "Checkout discount" },
+      { id: "login", name: "Login" },
+    ];
+    const flowArtifacts = path.join(flowRepo, ".verify", "artifacts");
+    const runFlows = (selected, runId) => {
+      const run = createProofRun(flowArtifacts, "flow-app", runId);
+      for (const flow of selected) {
+        run.addCheck({ id: flow.id, name: flow.name, kind: "runtime", status: "PASS" });
+      }
+      return run;
+    };
+
+    const partialArgs = parseRuntimeArgs(["--flow", "checkout"]);
+    assert.deepEqual(partialArgs, { flows: ["checkout"], listFlows: false });
+    const partialSelection = selectRuntimeFlows(runtimeFlows, partialArgs.flows);
+    assert.equal(partialSelection.filtered, true, "--flow checkout must mark the selection as filtered");
+    assert.deepEqual(
+      partialSelection.selected.map((flow) => flow.id),
+      ["checkout"]
+    );
+    const partialFinal = runFlows(partialSelection.selected, "partial-run").finalize({ filteredFlows: ["checkout"] });
+    assert.match(fs.readFileSync(partialFinal.proofMdPath, "utf8"), /PARTIAL RUN/);
+    const partialStatus = readFlowStatus();
+    assert.equal(partialStatus.stage, "needs-verify", "status must hold a filtered proof at needs-verify");
+    assert.equal(partialStatus.facts.proof.state, "partial");
+
+    const fullSelection = selectRuntimeFlows(runtimeFlows, parseRuntimeArgs([]).flows);
+    assert.equal(fullSelection.filtered, false, "an empty --flow request must select every flow");
+    assert.deepEqual(
+      fullSelection.selected.map((flow) => flow.id),
+      ["checkout", "login"]
+    );
+    const fullFinal = runFlows(fullSelection.selected, "full-run").finalize();
+    assert.doesNotMatch(fs.readFileSync(fullFinal.proofMdPath, "utf8"), /PARTIAL RUN/);
+    const fullStatus = readFlowStatus();
+    assert.equal(fullStatus.stage, "needs-grade", "status must advance to needs-grade after a full unfiltered proof");
+    assert.equal(fullStatus.facts.proof.state, "passing");
+
+    proofRun.addCheck({
+      id: "proof-10-partial-flow-filter",
+      name: "Flow-filtered runtime runs gate status (parseRuntimeArgs, selectRuntimeFlows)",
+      kind: "mutation",
+      status: "PASS",
+      command: "potetobuild status <fixture> --json",
+      redObserved:
+        "--flow checkout produced a PARTIAL RUN proof.md and status stayed at needs-verify with proof state partial",
+      greenObserved: "an unfiltered run on the same work tree moved status to needs-grade with proof state passing",
+    });
+
     const { doorsStatus: repoDoorsStatus, doorsReasons: repoDoorsReasons } = getRepoDoorInfo();
     const finalized = proofRun.finalize({
       doorsStatus: repoDoorsStatus,
@@ -815,7 +938,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
         '  Code --> Total["Total updates $54.98 -> $44.98"]',
         '  Total --> Clear["Click Clear -> $54.98"]',
       ].join("\n"),
-      summary: "All 8 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
+      summary: "All 10 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
     });
 
     const summaryOut = execFileSync(

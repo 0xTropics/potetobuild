@@ -286,7 +286,7 @@ function buildStarterRuntimeScript(): string {
   return `import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { createProofRun } from "potetobuild/verify";
+import { assertSafeRuntimeEnv, createProofRun, parseRuntimeArgs, selectRuntimeFlows } from "potetobuild/verify";
 
 function resolveRepoName() {
   try {
@@ -330,28 +330,64 @@ function resolveDoorsInfo() {
   return { doorsStatus: undefined, doorsReasons: [] };
 }
 
+// One entry per .verify/feature-map.md flow, e.g.
+// { id: "checkout", name: "Checkout discount", run: async (proofRun) => proofRun.addCheck({ ... }) }
+// Select flows with --flow <id>[,<id>] and list them with --list-flows.
+const flows = [];
+
+let selection;
+let listOnly = false;
+try {
+  assertSafeRuntimeEnv();
+  const args = parseRuntimeArgs();
+  listOnly = args.listFlows;
+  selection = selectRuntimeFlows(flows, listOnly ? [] : args.flows);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
+
+if (listOnly) {
+  if (flows.length === 0) console.log("No runtime flows are configured yet in .verify/runtime.mjs.");
+  for (const flow of flows) console.log(flow.name ? flow.id + " — " + flow.name : flow.id);
+  process.exit(0);
+}
+
 const proofRun = createProofRun(path.resolve(".verify/artifacts"), resolveRepoName());
-proofRun.saveArtifact(
-  "runtime.log",
-  "Starter runtime harness unconfigured. Implement .verify/feature-map.md flows in .verify/runtime.mjs.\\n",
-  "Runtime log",
-  "log"
-);
-proofRun.addCheck({
-  id: "starter-unconfigured",
-  name: "Replace starter runtime harness with real behavioral proofs",
-  kind: "runtime",
-  status: "FAIL",
-  details: "Untouched starter .verify/runtime.mjs; implement .verify/feature-map.md checks and set status PASS when verified.",
-});
+if (flows.length === 0) {
+  proofRun.saveArtifact(
+    "runtime.log",
+    "Starter runtime harness unconfigured. Implement .verify/feature-map.md flows in .verify/runtime.mjs.\\n",
+    "Runtime log",
+    "log"
+  );
+  proofRun.addCheck({
+    id: "starter-unconfigured",
+    name: "Replace starter runtime harness with real behavioral proofs",
+    kind: "runtime",
+    status: "FAIL",
+    details: "Untouched starter .verify/runtime.mjs; implement .verify/feature-map.md checks and set status PASS when verified.",
+  });
+} else {
+  for (const flow of selection.selected) {
+    await flow.run(proofRun);
+  }
+}
 const { doorsStatus, doorsReasons } = resolveDoorsInfo();
 const { bundle, proofMdPath } = proofRun.finalize({
   ...(doorsStatus ? { doorsStatus } : {}),
   ...(doorsReasons.length > 0 ? { doorsReasons } : {}),
-  summary: "Starter harness is not configured yet; implement .verify/feature-map.md checks in .verify/runtime.mjs.",
+  ...(selection.filtered ? { filteredFlows: selection.selected.map((flow) => flow.id) } : {}),
+  ...(flows.length === 0
+    ? { summary: "Starter harness is not configured yet; implement .verify/feature-map.md checks in .verify/runtime.mjs." }
+    : {}),
 });
-console.error("Starter runtime harness is unconfigured (bundle status:", bundle.overallStatus, "):", proofMdPath);
-process.exitCode = 1;
+if (flows.length === 0) {
+  console.error("Starter runtime harness is unconfigured (bundle status:", bundle.overallStatus, "):", proofMdPath);
+} else {
+  console.log("Runtime proof", bundle.overallStatus + (selection.filtered ? " (partial run)" : "") + ":", proofMdPath);
+}
+process.exitCode = bundle.overallStatus === "PASS" ? 0 : 1;
 `;
 }
 
