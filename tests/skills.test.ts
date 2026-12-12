@@ -230,6 +230,26 @@ Body
     expect(verify).toContain("`needs-verify`");
   });
 
+  it("pb-bootstrap and pb-upgrade keep guard, flow parsing, and --list-flows above createProofRun with repo-specific keys", () => {
+    for (const skill of ["pb-bootstrap", "pb-upgrade"]) {
+      const content = readSkill(skill);
+      expect(content, skill).toMatch(/ABOVE `createProofRun\(\)`/);
+      expect(content, skill).toMatch(/writes? 0 artifacts/);
+      expect(content, skill).toContain("assertSafeRuntimeEnv(process.env, { dbUrlKeys, backendUrlKeys })");
+      expect(content, skill).toMatch(/inspects `process\.env` only/);
+      expect(content, skill).toContain(".env*");
+    }
+    expect(whatsNextLines(readSkill("pb-upgrade"))?.join("\n")).toContain("npm install --no-audit --no-fund");
+  });
+
+  it("pb-grade, pb-upgrade, and pb-fix say the calling builder agent writes grade.json after the read-only reviewer", () => {
+    for (const skill of ["pb-grade", "pb-upgrade", "pb-fix"]) {
+      const content = readSkill(skill);
+      expect(content, skill).toMatch(/calling \(builder\) agent[^\n]*writes `\.verify\/artifacts\/latest\/grade\.json`/);
+      expect(content, skill).toContain("`ready-for-pr`");
+    }
+  });
+
   it("pb-grade dispatches the reviewer at medium reasoning effort unless the user asks for high", () => {
     const content = fs.readFileSync(path.join(REPO_SKILLS_DIR, "pb-grade", "SKILL.md"), "utf8");
     expect(validateSkillMarkdown("skills/pb-grade/SKILL.md", content)).toEqual([]);

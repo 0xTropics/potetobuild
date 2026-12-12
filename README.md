@@ -126,46 +126,57 @@ Do not run `pb-bootstrap` on a completely empty directory — wait until a minim
 
 ### Option B: Brownfield setup (existing project)
 
-#### 1. First time on an existing repo (`pb-bootstrap`)
+For an existing app, add `potetobuild` on its own setup branch, let `pb-bootstrap` wire it around your current code, then hand bugs and small tasks to `pb-fix`.
 
-1. **Start from a clean branch:** pull your latest default branch and create a dedicated setup branch (for example `chore/potetobuild-bootstrap`).
-2. **Add `potetobuild` as a dev dependency:**
+1. **Install `potetobuild` on a setup branch:** pull your latest default branch, create a dedicated setup branch, and add `potetobuild` as a dev dependency (add `knip` with `npm install -D knip` if you want unused files and exports checked):
 
 ```bash
+git switch -c chore/potetobuild-bootstrap
 npm install -D github:0xTropics/potetobuild
 ```
 
-*(Optionally install `knip` via `npm install -D knip` if you want unused files and exports checked automatically.)*
-3. **Run `pb-bootstrap` (fresh thread on that branch):** tell your agent:
+2. **Run `pb-bootstrap` (fresh thread on that branch):** tell your agent:
 
 > Run `pb-bootstrap` on this repo.
 
-Your agent will inspect the existing codebase and handle setup cleanly without breaking your current app:
-   - Reads `package.json`, `tsconfig.json`, ESLint config, directory layout, and existing sensitive paths (migrations, billing, auth, deploys).
-   - Wires `potetobuild/eslint` while allowlisting justified pre-existing timers (`allowTimersInFiles`) and keeping `banTimers: true` on new files (or notes if your repo needs an ESLint 9 flat-config upgrade first).
-   - Wires `check:deadcode` if `knip` is installed, keeps `AGENTS.md` at `<= 120` lines (moving bulky docs under `docs/` if needed), and links `CLAUDE.md`.
-   - Documents 3–5 real existing user flows in `.verify/feature-map.md` and builds an offline-isolated `.verify/runtime.mjs` that boots the app locally, verifies real behavior, and writes `.verify/artifacts/latest/proof.md`.
-4. **Review and merge the bootstrap PR:** read `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md`, open the PR on GitHub, add the `one-way-door-approved` label once checks pass, and merge.
+   It reads your existing config, layout, and sensitive paths (migrations, billing, auth, deploys), wires `potetobuild/eslint` without breaking current code, documents 3–5 real user flows in `.verify/feature-map.md`, and builds an offline-isolated `.verify/runtime.mjs` that boots the app locally and writes `.verify/artifacts/latest/proof.md`. Review those files and `.verify/one-way-doors.yml`, open the PR, add `one-way-door-approved` once checks pass, and merge.
 
-#### 2. Upgrading an older bootstrapped repo (`pb-upgrade`)
-
-`potetobuild status` reports an `upgradeWarning` when a bootstrapped repo is behind the installed CLI (an older `potetobuild` version, a `.verify/runtime.mjs` without the env guard or `--flow` support, a Next.js `typecheck` without `next typegen`, or a CI workflow without the pre-install guard). `pb-guide` and `pb-fix` surface the same warning, and also flag repos too old to have `status` at all (pre-`v0.3.0`). Open a fresh thread and tell your agent:
-
-> Run `pb-upgrade` on this repo.
-
-The upgrade lands in its own standalone PR (for example `chore/potetobuild-upgrade-v0.5.0`), patches only the reported gaps without touching your custom boundary rules, one-way doors, or feature-map flows, and needs the `one-way-door-approved` label because it changes `package.json`, the lockfile, and usually `.verify/runtime.mjs` or CI. Start other work from the default branch after it merges.
-
-#### 3. Day-to-day bugs, screenshots, or task batches (`pb-fix`)
-
-For a single bug, paste the description, error, or screenshot:
+3. **Hand off bugs and small tasks (`pb-fix`):** open an orchestrator thread on the repo and paste one bug, error, or screenshot:
 
 > Run `pb-fix` on this bug/screenshot: <describe the bug or attach the screenshot>
 
-For a batch from a client, fill in [`templates/FIX-REQUEST.md`](templates/FIX-REQUEST.md) (one entry per bug or small feature) and say:
+   For a batch from a client, fill in [`templates/FIX-REQUEST.md`](templates/FIX-REQUEST.md) (one entry per bug or small feature) and say:
 
 > Run `pb-fix` on the items in this fix request: <paste the filled-in FIX-REQUEST.md>
 
-`pb-fix` checks readiness and upgrade gaps first, reproduces each bug RED (failing test or Playwright repro) before fixing, asks all its clarifying questions in one batch, fans independent items out to parallel worktrees only where files do not overlap, runs `pb-ratchet` plus a full `pb-verify` and `pb-grade` for each PR, and ends with one review table (PR, proof verdict, grade, one-way-door flag, CI status). It never merges or deploys without you.
+   What `pb-fix` expects in a fix request:
+   - **Where / Flow:** the page, route, or `.verify/feature-map.md` flow id, plus the steps to reach it.
+   - **What's wrong / Goal:** what happens now (bug) or the small change wanted (feature).
+   - **Expected behavior:** what should happen once the item is done.
+   - **Screenshot / Error log:** a screenshot, console error, or stack trace, or "none".
+   - **Out of scope / Do not touch:** files, pages, copy, or behavior that must stay as they are.
+   - **Constraints & Decisions (batches):** priority, deadline, copy or design rules, and decisions already made.
+
+   `pb-fix` checks readiness and upgrade gaps first, reproduces each bug RED (failing test or Playwright repro) before fixing, asks its clarifying questions in one batch, runs separate worktrees in parallel only for items whose files do not overlap, runs `pb-ratchet` plus a full `pb-verify` and `pb-grade` for each PR, and ends with one review table (PR, proof verdict, grade, one-way-door flag, CI status). It never merges or deploys without you.
+
+<details>
+<summary><code>pb-upgrade</code> and manual brownfield setup</summary>
+
+**Upgrading an older bootstrapped repo (`pb-upgrade`).** `potetobuild status` reports an `upgradeWarning` when a bootstrapped repo is behind the installed CLI (an older `potetobuild` version, a `.verify/runtime.mjs` without the env guard or `--flow` support, a Next.js `typecheck` without `next typegen`, or a CI workflow without the pre-install guard). `pb-guide` and `pb-fix` surface the same warning, and also flag repos too old to have `status` at all (pre-`v0.3.0`). Open a fresh thread and tell your agent:
+
+> Run `pb-upgrade` on this repo.
+
+The upgrade lands in its own standalone PR (for example `chore/potetobuild-upgrade-v0.5.1`), patches only the reported gaps without touching your custom boundary rules, one-way doors, or feature-map flows, and needs the `one-way-door-approved` label because it changes `package.json`, the lockfile, and usually `.verify/runtime.mjs` or CI. Start other work from the default branch after it merges.
+
+If production runs directly from a git checkout of the repo, sync that checkout after the merge with `npm install --no-audit --no-fund` instead of `npm ci`. `npm ci` deletes `node_modules` first, which can break the running app.
+
+**Manual brownfield setup (one step at a time).**
+
+1. Pull your default branch, create `chore/potetobuild-bootstrap`, and run `npm install -D github:0xTropics/potetobuild` (plus `npm install -D knip` if wanted).
+2. Run `Run pb-bootstrap on this repo` in a fresh thread on that branch. It allowlists justified pre-existing timers (`allowTimersInFiles`) while keeping `banTimers: true` on new files (or notes if your repo needs an ESLint 9 flat-config upgrade first), wires `check:deadcode` if `knip` is installed, keeps `AGENTS.md` at `<= 120` lines (moving bulky docs under `docs/` if needed), and links `CLAUDE.md`.
+3. Inspect `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md`, open the PR, add `one-way-door-approved`, and merge.
+
+</details>
 
 ### Day-to-day feature loop (greenfield and brownfield)
 

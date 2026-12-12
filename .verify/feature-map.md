@@ -38,4 +38,4 @@
 
 ## Feature: Upgrade Gap Detection (`status` `facts.upgrade`)
 - **Reach:** Run `node dist/cli/index.js status <dir> --json` in a bootstrapped repo pinned to an older potetobuild
-- **Proof:** A repo pinned to `#v0.2.0` whose `.verify/runtime.mjs` lacks `assertSafeRuntimeEnv` and `--flow` support reports `facts.upgrade.needsUpgrade: true` with `potetobuild-version`, `runtime-env-guard`, and `runtime-flow-filter` gaps and a non-null `upgradeWarning`, at the same stage (`ready-for-task`); after bumping to `#v0.5.0` and wiring `assertSafeRuntimeEnv`, `parseRuntimeArgs`, and `selectRuntimeFlows`, it reports `needsUpgrade: false`, `gaps: []`, and `upgradeWarning: null`.
+- **Proof:** A repo pinned to `#v0.2.0` whose `.verify/runtime.mjs` lacks `assertSafeRuntimeEnv` and `--flow` support reports `facts.upgrade.needsUpgrade: true` with `potetobuild-version`, `runtime-env-guard`, and `runtime-flow-filter` gaps and a non-null `upgradeWarning`, at the same stage (`ready-for-task`); after bumping to `#v0.5.1` and wiring `assertSafeRuntimeEnv`, `parseRuntimeArgs`, and `selectRuntimeFlows`, it reports `needsUpgrade: false`, `gaps: []`, and `upgradeWarning: null`.
