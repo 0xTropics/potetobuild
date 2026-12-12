@@ -83,9 +83,9 @@ node dist/cli/index.js install-skills --target all
 
 ### Option A: Greenfield setup (brand-new project)
 
-Do not run `pb-bootstrap` on a completely empty directory — wait until a minimal runnable skeleton exists so strict boundaries and `.verify/runtime.mjs` immediately validate real code instead of placeholders.
+For a brand-new app, write your spec first and let `pb-execute` build it step by step in isolated worktree PRs — bootstrapping the repo in Slice 1 and pausing only when a decision, risky approval, or merge needs you.
 
-1. **Create the repository and connect GitHub:** create an empty local repo with an empty initial commit and push `main` so your framework scaffolder still sees an empty folder while GitHub Actions has a base branch to compare PRs against:
+1. **Create the repository and connect GitHub:** create an empty local repo with an empty initial commit and push `main` so Slice 1 can scaffold cleanly while GitHub Actions already has a `main` branch to compare PRs against:
 
 ```bash
 git init -b main
@@ -94,14 +94,34 @@ git commit --allow-empty -m "Initial commit"
 git push -u origin main
 ```
 
-2. **Brainstorm and save your spec (fresh thread):** define the product goals, target users, tech stack, 3–5 core user flows, folder boundaries (e.g., `src/client`, `src/server`, `src/shared`), and any high-risk areas (auth, payments, database schema, deploys). Save this concisely (for example in `docs/spec.md`).
-3. **Scaffold a minimal walking skeleton (commit and push to `main`):** initialize your framework (Next.js / TypeScript / ESLint 9 / tests / optional `knip` and Playwright), install `potetobuild` (`npm install -D github:0xTropics/potetobuild`), create your top-level layer folders, and verify one minimal working route or page runs.
-4. **Run `pb-bootstrap` on PR #1 (fresh thread on a branch):** create a branch (for example `chore/potetobuild-bootstrap`) and tell your agent:
+2. **Create `docs/PRD.md` using the PRD template (fresh thread):** give an agent [`templates/PRD.md`](templates/PRD.md) (bundled with `potetobuild`) so it interviews you and writes a complete spec without guessing scope. Commit and push `docs/PRD.md` to `main`.
 
-> Run `pb-bootstrap` on this repo.
+> Read `templates/PRD.md` from `potetobuild`. Interview me in one short question batch, fill out every section without inventing scope I didn't approve, and save the finished spec to `docs/PRD.md` (with Open Questions set to `None — all resolved.`).
 
-Your agent inspects the skeleton, configures `.verify/boundaries.json`, `.verify/one-way-doors.yml`, CI workflows, `.verify/feature-map.md`, and `.verify/runtime.mjs` (producing `.verify/artifacts/latest/proof.md`), and verifies everything passes.
-5. **Review and merge PR #1:** open `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md` to confirm they match what you care about. Open the PR on GitHub — CI will flag it as needing human review (because it adds workflow and package configs); add the `one-way-door-approved` label once satisfied, wait for green checks, and merge.
+   What `pb-execute` expects in `docs/PRD.md`:
+   - **Goals & Out of Scope:** clear v1 deliverables plus explicit non-goals so agents do not invent features.
+   - **Folder Boundaries & Stack:** top-level directories (client vs. services vs. database) so Slice 1 can wire `.verify/boundaries.json`.
+   - **Core User Flows (`Reach` & `Proof`):** 3–6 flows with IDs so `.verify/feature-map.md` and `--flow <id>` checks map cleanly.
+   - **One-Way Doors & Test Isolation:** billing, auth, migrations, and deploy paths, plus local fixture/DB test assumptions for `assertSafeRuntimeEnv()`.
+   - **Ordered Vertical PR Slices:** starting with Slice 1 (minimal runnable skeleton + `pb-bootstrap`), with parallel-safe slices marked only where files do not overlap.
+
+3. **Kick off the outer loop (`pb-execute`):** open an orchestrator thread on the repo and say:
+
+> Run `pb-execute` on `docs/PRD.md`.
+
+   From there, `pb-execute` asks any remaining clarifying questions upfront, scaffolds Slice 1 (`pb-bootstrap`) first, works through the ordered slices in isolated worktrees (TDD, `--flow` iteration, full `pb-verify`, independent `pb-grade`), and pings you only for decisions, `one-way-door-approved` labels, and PR merge approvals.
+
+<details>
+<summary>Manual greenfield setup (one step at a time)</summary>
+
+Do not run `pb-bootstrap` on a completely empty directory — wait until a minimal runnable skeleton exists so strict boundaries and `.verify/runtime.mjs` immediately validate real code instead of placeholders.
+
+1. Initialize the repo with an empty commit pushed to `main` (see step 1 above) and save your spec in `docs/PRD.md`.
+2. Scaffold a minimal walking skeleton on `main` (framework, TypeScript, ESLint 9, test runner, `npm install -D github:0xTropics/potetobuild`, top-level layer folders, and one minimal working route).
+3. Branch off `main` (e.g. `chore/potetobuild-bootstrap`) and run `Run pb-bootstrap on this repo`.
+4. Inspect `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md`, open the PR, add `one-way-door-approved`, and merge.
+
+</details>
 
 ### Option B: Brownfield setup (existing project)
 
