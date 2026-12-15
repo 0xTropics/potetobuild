@@ -37,7 +37,7 @@ node dist/cli/index.js install-skills --target all
 ```
 
 - **Claude Code, Gemini (Antigravity), and Cursor:** linked automatically by `install-skills --target all` into `~/.claude/skills`, `~/.gemini/config/skills`, and `~/.cursor/skills` (preview first with `--dry-run`).
-- **Codex:** symlink `skills/pb-*` into `~/.codex/skills/` (or point Codex directly at any [`skills/pb-*/SKILL.md`](skills/)).
+- **Codex:** point Codex directly at any [`skills/pb-*/SKILL.md`](skills/) file (`install-skills` currently targets Claude Code, Gemini/Antigravity, and Cursor).
 - **Important:** disable legacy always-on prompt plugins/hooks in your harness so nothing competes with these on-demand commands.
 
 ---
@@ -77,7 +77,7 @@ git push -u origin main
 **What `pb-execute` expects in `docs/PRD.md`:**
 - **Goals & Out of Scope:** clear v1 deliverables plus explicit non-goals so agents do not invent features.
 - **Folder Boundaries & Stack:** top-level directories (client vs. services vs. database) so Slice 1 can wire `.verify/boundaries.json`.
-- **Core User Flows (`Reach` &amp; `Proof`):** 3–6 flows with IDs so `.verify/feature-map.md` and `--flow &lt;id&gt;` checks map cleanly.
+- **Core User Flows (`Reach` &amp; `Proof`):** 3–6 flows with IDs so `.verify/feature-map.md` and `--flow <id>` checks map cleanly.
 - **One-Way Doors &amp; Test Isolation:** billing, auth, migrations, and deploy paths, plus local fixture/DB test assumptions for `assertSafeRuntimeEnv()`.
 - **Ordered Vertical PR Slices:** starting with Slice 1 (minimal runnable skeleton + `pb-bootstrap`), with parallel-safe slices marked only where files do not overlap.
 
@@ -139,7 +139,7 @@ The upgrade lands in its own standalone PR (e.g. `chore/potetobuild-upgrade-v0.5
 **Manual brownfield setup (one step at a time):**
 
 1. Pull your default branch, create `chore/potetobuild-bootstrap`, and run `npm install -D github:0xTropics/potetobuild` (plus `npm install -D knip` if wanted).
-2. Run `Run pb-bootstrap on this repo` in a fresh thread on that branch. It allowlists justified pre-existing timers (`allowTimersInFiles`) while keeping `banTimers: true` on new files (or notes if your repo needs an ESLint 9 flat-config upgrade first), wires `check:deadcode` if `knip` is installed, keeps `AGENTS.md` at `<= 120` lines (moving bulky docs under `docs/` if needed), and links `CLAUDE.md`.
+2. Run `Run pb-bootstrap on this repo` in a fresh thread on that branch. `pb-bootstrap` inspects `package.json`, framework configs, tests, directory layout, irreversible paths, and 3–5 core flows; configures `.verify/boundaries.json`, `.verify/one-way-doors.yml`, `.verify/feature-map.md`, `.verify/runtime.mjs` (using `potetobuild/verify` with `assertSafeRuntimeEnv()`, `parseRuntimeArgs()`, and `selectRuntimeFlows()`), `.github/pull_request_template.md`, and `.github/workflows/potetobuild-ci.yml`; wires `potetobuild/eslint` (allowlisting justified pre-existing timers in `allowTimersInFiles` while keeping `banTimers: true` on new files, or flagging if an ESLint 9 flat-config upgrade is needed first) and `"check:deadcode": "knip"` if wanted; keeps `AGENTS.md` at `<= 120` lines and links `CLAUDE.md`; and runs `verify:static`, `verify:runtime`, and `potetobuild proof-summary` before opening the bootstrap PR.
 3. Inspect `.verify/feature-map.md`, `.verify/one-way-doors.yml`, and `.verify/artifacts/latest/proof.md`, open the PR, add `one-way-door-approved`, and merge.
 
 </details>
@@ -182,7 +182,7 @@ Being explicit about boundaries in `v0.5.x`:
 - **Agent & harness portability:**
   - All CLI checks and 5 skills (**`pb-bootstrap`**, **`pb-verify`**, **`pb-ratchet`**, **`pb-no-comments`**, **`pb-guide`**) work across **Claude Code, Gemini, Codex, and Cursor**.
   - **`pb-execute`**, **`pb-fix`**, **`pb-grade`**, and the review/PR steps in **`pb-upgrade`** currently dispatch **T3 Code**'s orchestration tools (`t3_thread_launch`, `delegate_task`, `pull_request_create`, `watch_pull_request`).
-  - `install-skills --target all` links Claude Code, Antigravity/Gemini, and Cursor automatically; **Codex** skills are linked manually from `skills/pb-*`.
+  - `install-skills --target all` links Claude Code, Antigravity/Gemini, and Cursor automatically; for **Codex**, point the agent directly at [`skills/pb-*/SKILL.md`](skills/).
 - **Human-in-the-loop merges & deploys:** `potetobuild` opens PRs and blocks risky edits until `one-way-door-approved` is added, but it **never merges PRs or runs deploys automatically**.
 - **GitHub CI runs static checks, not browsers:** Starter `.github/workflows/potetobuild-ci.yml` enforces the pre-install door guard, `check-doors`, and `verify:static` — live browser `verify:runtime` and screenshot uploads run locally today.
 - **Out of scope:** No formal verification (TLA+, Lean), UI property fuzzing (Bombadil), standalone `state-chart` skill, or automated skill-eval harness in `v0.5.x`.
@@ -196,7 +196,7 @@ Being explicit about boundaries in `v0.5.x`:
 
 When working outside `pb-execute` or `pb-fix`, follow this lean loop on a fresh thread and branch off your default branch (run `pb-guide` or `npx potetobuild status` any time to check what is next):
 
-1. **Build normally** (updating `.verify/feature-map.md` and `.verify/runtime.mjs` whenever user flows change). Iterate quickly with `npm run verify:runtime -- --flow &lt;id&gt;`; filtered proofs are marked `partial` and do not count as verified.
+1. **Build normally** (updating `.verify/feature-map.md` and `.verify/runtime.mjs` whenever user flows change). Iterate quickly with `npm run verify:runtime -- --flow <id>`; filtered proofs are marked `partial` and do not count as verified.
 2. **Run `pb-verify`** when finished (a full, unfiltered run), then inspect `.verify/artifacts/latest/proof.md` (verdict banner, flagged doors, inline screenshots, and user-flow diagram).
 3. **Run `pb-grade`** for an independent cross-model review with zero builder memory; fix real findings and record `.verify/artifacts/latest/grade.json` so `potetobuild status` advances to `ready-for-pr`.
 4. **Run `pb-ratchet` (and `pb-no-comments`)** whenever you or a reviewer catch a repeatable bug or leftover workaround.
@@ -247,10 +247,17 @@ Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED
 | `ready-for-pr` | Passing fresh proof plus `{"verdict": "PASS"}` in `.verify/artifacts/latest/grade.json` |
 | `merged-cleanup` | Clean non-default branch whose work is provably in the base branch (zero unmerged changes) |
 
-- **Proof freshness:** Content-based via `workTreeFingerprint` (hashes paths and contents of all tracked and untracked non-ignored files). Any file edit, addition, rename, deletion, or revert invalidates older proofs; committing/staging verified work does not. Ignored files (build output, `.env`) are excluded.
+- **Exit behavior &amp; warnings:** `potetobuild status` always exits `0` unless it encounters an error (it never fails with exit `2`). When `.verify/one-way-doors.yml` is missing or cannot be parsed, `doorWarning` flags that high-risk changes are not being checked.
+- **Proof freshness:** Content-based via `workTreeFingerprint` (hashes paths and contents of all tracked and untracked non-ignored files; ignored files such as build output and `.env` are excluded). Any file edit, addition, rename, deletion, or revert invalidates older proofs, while committing or staging verified work does not. A proof without a `workTreeFingerprint` (written by an older `potetobuild` or outside git) is treated as `unfingerprinted` and stays in `needs-verify`. Because hashing inspects every non-ignored file, `status` runs noticeably slower on very large repositories.
 - **Grade freshness:** `grade.json` only counts when its file mtime is strictly later than the proof's `timestamp`.
-- **Upgrade gaps:** `readUpgradeFacts` reports gaps by id (`potetobuild-version`, `runtime-env-guard`, `runtime-flow-filter`, `nextjs-typegen`, `ci-pre-install-guard`) in `facts.upgrade` and `upgradeWarning` without changing the stage or next step.
-- **Default branch:** Resolves `--base`, else `origin/HEAD`, then `main`/`master`; refuses to guess when none exist and prompts for `--base &lt;branch&gt;` or `git remote set-head origin -a`.
+- **Merged-branch cleanup safety (`merged-cleanup`):** Triggers only when the working tree is clean on a non-default branch whose commits are already in the base branch (commit ancestry or patch equivalence), or when `commitsAhead === 0` and either the upstream branch is gone or the branch sits behind base with a non-base tip (such as an empty/squashed remnant). A branch with unmerged commits ahead — including a closed-unmerged PR whose upstream was deleted — stays protected from cleanup suggestions.
+- **Upgrade gaps (`readUpgradeFacts`):** Reported in `facts.upgrade` and `upgradeWarning` without changing the stage or next step:
+  - `potetobuild-version`: installed or declared `potetobuild` version is older than the running CLI.
+  - `nextjs-typegen`: Next.js 15.5+ project with `tsconfig.json` has a `typecheck`/`type-check` script missing `next typegen`.
+  - `runtime-env-guard`: `.verify/runtime.mjs` does not call `assertSafeRuntimeEnv()`.
+  - `runtime-flow-filter`: `.verify/runtime.mjs` does not support `--flow` (`parseRuntimeArgs` / `selectRuntimeFlows`).
+  - `ci-pre-install-guard`: `.github/workflows/potetobuild-ci.yml` installs dependencies before guarding dependency and CI one-way doors.
+- **Default branch:** Resolves `--base`, else `origin/HEAD`, then `main`/`master`; refuses to guess when none exist and prompts for `--base <branch>` or `git remote set-head origin -a`.
 
 </details>
 
@@ -297,15 +304,16 @@ Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED
 4. **Runtime Verification &amp; Visual Proof Bundles (`potetobuild/verify`, `src/verify/index.ts`, `src/core/proof.ts`, `src/core/env-guard.ts`):**
    - **Process lifecycle:** `startManagedProcess` (detached POSIX process group, log streaming, `env` merge + `inheritEnv: false`), `stopManagedProcess` (`SIGTERM` → `graceMs` → `SIGKILL`), `waitForHttpReady`, `waitForLogPattern`.
    - **Runtime isolation (`checkRuntimeEnv`, `assertSafeRuntimeEnv`):** flags live payment prefixes (`sk_live_`, `pk_live_`, `rk_live_`, `whsec_live_`), non-local database URL keys (`DATABASE_URL`, `DIRECT_URL`, `POSTGRES_URL`, `POSTGRES_PRISMA_URL`, `POSTGRES_URL_NON_POOLING`, `MONGODB_URI`, `REDIS_URL`), hosted backend keys (`SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_URL`, `EXPO_PUBLIC_SUPABASE_URL`, `CONVEX_URL`, `NEXT_PUBLIC_CONVEX_URL`, `UPSTASH_REDIS_REST_URL`, `TURSO_DATABASE_URL`, `LIBSQL_URL`, `PLANETSCALE_DATABASE_URL`), and any `*_URL` pointing at known hosted DB suffixes (never printing values or credentials). Local hosts, `.localhost`, Unix socket queries (`?host=/tmp`), `file:`, `:memory:`, and `allowedHosts` pass; additional repo keys can be passed via `{ dbUrlKeys, backendUrlKeys }`.
-   - **Flow filtering (`parseRuntimeArgs`, `selectRuntimeFlows`):** reads `--flow <id>` (comma-separated or repeated) and `--list-flows`; `finalize({ filteredFlows })` marks `proof.md` as `PARTIAL RUN` rather than `SAFE TO MERGE`.
-   - **Proof Bundle (`createProofRun`, `renderProofMarkdown`, `validateProofBundle`, `describeHumanVerdict`):** saves timestamped runs + `.verify/artifacts/latest/`, computes `workTreeFingerprint`, embeds segment-encoded screenshot links and optional Mermaid `flowDiagram`, validates `SKIPPED` reasons (`>= 5` non-whitespace chars), enforces `isSubpath` artifact safety, and refuses empty artifact files.
+   - **Flow filtering (`parseRuntimeArgs`, `selectRuntimeFlows`):** reads `--flow <id>` (comma-separated or repeated) and `--list-flows`. `selectRuntimeFlows` matches case-insensitively by `id`, `name`, or slugified `name` in configured order, throwing an error with available IDs if any requested flow is unknown. `finalize({ filteredFlows })` marks filtered runs as `PARTIAL RUN` rather than `SAFE TO MERGE`.
+   - **Proof Bundle (`createProofRun`, `renderProofMarkdown`, `validateProofBundle`, `describeHumanVerdict`):** saves timestamped runs + `.verify/artifacts/latest/`, computes `workTreeFingerprint`, embeds segment-encoded screenshot links and optional Mermaid `flowDiagram`, validates `SKIPPED` reasons (`>= 5` non-whitespace chars), enforces `isSubpath` artifact safety, and refuses empty artifact files. `finalize` marks `overallStatus` as `FAIL` if any check failed or if zero checks passed (including when every check is `SKIPPED`). `describeHumanVerdict` derives five PR-ready verdicts: `DO NOT MERGE — Verification failed`, `PARTIAL RUN — Filtered to: ...`, `NEEDS YOUR REVIEW — Touches high-impact areas`, `PASS WITH SKIPPED CHECKS — ...`, and `SAFE TO MERGE — Reversible change verified` (or `CHECKS PASSED — Door status not checked` when door status is unrecorded).
 
 5. **One-Way-Door Classifier &amp; CI Workflow (`src/core/doors.ts`, `templates/github/potetobuild-ci.yml`):**
    - `evaluateOneWayDoors` inspects paths and unified diffs (`contentPatterns` / `unverified-content`). Starter `.verify/one-way-doors.yml` protects `knip.json`, `knip.config.*`, dependencies, `.verify/` configs, billing/auth paths, migrations, and destructive SQL patterns.
-   - `potetobuild-ci.yml` checks dependency/workflow diffs *before* `npm ci` runs install scripts, then evaluates `check-doors` against the base branch's `.verify/one-way-doors.yml` and runs `npm run verify:static`.
+   - **Pre-install CI guard:** `potetobuild-ci.yml` runs `git diff --quiet "origin/${BASE_REF}...HEAD"` *before* `setup-node` / `npm ci` across `package.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `.npmrc`, and `.github/workflows/potetobuild-ci.yml`, failing unless the PR carries the `one-way-door-approved` label (so untrusted PRs cannot execute modified install scripts before human approval).
+   - **Policy gate:** after `npm ci`, CI reads `origin/${BASE_REF}:.verify/one-way-doors.yml` (falling back to the PR branch's `.verify/one-way-doors.yml` when the base branch has none yet), runs `check-doors --base "origin/${BASE_REF}"`, blocks on exit `2` (`HUMAN_REVIEW_REQUIRED`) without `one-way-door-approved`, and then runs `npm run verify:static`.
 
 6. **Dead-Code (`knip`), Next.js `typecheck`, &amp; Skill Installer (`src/cli/index.ts`, `src/core/skills.ts`):**
-   - `init` wires `"check:deadcode": "knip"` into `verify:static` when `knip` is present, and prefixes `typecheck` with `next typegen &&` on Next.js 15.5+ repos.
+   - `init` wires `"check:deadcode": "knip"` into `verify:static` when `knip` is present, and sets `typecheck` to `next typegen && tsc --noEmit` on Next.js 15.5+ repos *only* when `typecheck`/`type-check` is missing (with `tsconfig.json`) or equals plain `tsc --noEmit`; custom scripts and `next` ranges starting below `15.5` are left untouched with a note.
    - `installSkills` validates `disable-model-invocation: true` and zero `hooks` before symlinking skills into `--target claude|antigravity|cursor|all` (27 symlinks across 9 skills).
 
 7. **Workflow Stage Report (`potetobuild status`, `src/core/status.ts`, `src/core/upgrade.ts`):**
