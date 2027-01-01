@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkBoundariesWithReport, parseBoundariesConfig } from "../core/boundaries.js";
 import { type DiffInput, type DoorEvaluationResult, evaluateOneWayDoors, parseOneWayDoorsConfig } from "../core/doors.js";
+import { ONE_WAY_DOOR_LABEL, parseGitHubRepoSlug, scaffoldBaselineRepoFiles, validateRepoName } from "../core/init-repo.js";
 import { type ProofBundle, renderProofMarkdown, validateProofBundle } from "../core/proof.js";
 import { checkRepoStructure } from "../core/repo-check.js";
 import { installSkills, type SkillTargetName } from "../core/skills.js";
@@ -43,6 +44,13 @@ const SCHEMAS: Record<string, CommandSchema> = {
     usage: "potetobuild init [dir] [--stack nextjs|node|generic] [--dry-run] [--force] [--json]",
     valueFlags: ["stack"],
     boolFlags: ["dry-run", "force", "json"],
+    maxPositional: 1,
+  },
+  "init-repo": {
+    name: "init-repo",
+    usage: "potetobuild init-repo [dir] [--name <repo-name>] [--owner <github-owner>] [--no-github] [--dry-run] [--force] [--json]",
+    valueFlags: ["name", "owner"],
+    boolFlags: ["no-github", "dry-run", "force", "json"],
     maxPositional: 1,
   },
   "check-doors": {
@@ -1375,11 +1383,298 @@ function cmdInstallSkills(args: string[]): number {
   return 0;
 }
 
+function runCmd(cmd: string, args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
+  try {
+    const stdout = execFileSync(cmd, args, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { ok: true, stdout: stdout.trim(), stderr: "" };
+  } catch (err) {
+    const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
+    const stdout = typeof e.stdout === "string" ? e.stdout : e.stdout?.toString("utf8") ?? "";
+    const stderr = typeof e.stderr === "string" ? e.stderr : e.stderr?.toString("utf8") ?? e.message ?? "";
+    return { ok: false, stdout: stdout.trim(), stderr: stderr.trim() };
+  }
+}
+
+function findExistingAncestor(targetDir: string): string {
+  let current = path.resolve(targetDir);
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return current;
+}
+
+function cmdInitRepo(args: string[]): number {
+  const schema = SCHEMAS["init-repo"]!;
+  const flags = parseCommandArgs(args, schema);
+  if (flags.help) {
+    console.log(schema.usage);
+    return 0;
+  }
+
+  const targetDir = path.resolve(flags.positional[0] ?? process.cwd());
+  const repoName = validateRepoName(flags.values.name ?? path.basename(targetDir));
+  const owner = flags.values.owner?.trim();
+  const noGithub = flags.booleans.has("no-github");
+  const dryRun = flags.booleans.has("dry-run");
+  const force = flags.booleans.has("force");
+  const jsonOut = flags.booleans.has("json");
+
+  const dirExists = fs.existsSync(targetDir);
+  const probeDir = dirExists ? targetDir : findExistingAncestor(targetDir);
+  const topLevelCheck = fs.existsSync(probeDir)
+    ? runCmd("git", ["rev-parse", "--show-toplevel"], probeDir)
+    : { ok: false, stdout: "", stderr: "" };
+  const isGitRepoHere =
+    topLevelCheck.ok &&
+    dirExists &&
+    fs.realpathSync(topLevelCheck.stdout) === fs.realpathSync(targetDir);
+
+  if (topLevelCheck.ok && !isGitRepoHere) {
+    throw new Error(
+      `Refusing to initialize a nested git repository inside existing repository '${topLevelCheck.stdout}'.`
+    );
+  }
+
+  const BASELINE_FILES = [".gitignore", "AGENTS.md", "CLAUDE.md"] as const;
+  const baselineSet = new Set<string>(BASELINE_FILES);
+
+  let preExistingHasHead = false;
+  let preExistingBranch = "main";
+  let preExistingClean = true;
+  let preExistingBaselineDirty = false;
+
+  if (isGitRepoHere) {
+    preExistingHasHead = runCmd("git", ["rev-parse", "--verify", "HEAD"], targetDir).ok;
+    const symBranch = runCmd("git", ["symbolic-ref", "--short", "HEAD"], targetDir);
+    if (symBranch.ok && symBranch.stdout.length > 0) {
+      preExistingBranch = symBranch.stdout;
+    } else if (preExistingHasHead) {
+      const revBranch = runCmd("git", ["rev-parse", "--abbrev-ref", "HEAD"], targetDir);
+      if (revBranch.ok && revBranch.stdout.length > 0) {
+        preExistingBranch = revBranch.stdout;
+      }
+    }
+
+    if (preExistingHasHead && preExistingBranch !== "main") {
+      throw new Error(
+        `Refusing to run init-repo on branch '${preExistingBranch}'. Switch to 'main' first.`
+      );
+    }
+
+    const preStaged = runCmd("git", ["diff", "--cached", "--name-only"], targetDir);
+    if (preStaged.ok && preStaged.stdout.length > 0) {
+      const stagedFiles = preStaged.stdout.split("\n").map((f) => f.trim()).filter(Boolean);
+      const unrelated = stagedFiles.filter((f) => !baselineSet.has(f));
+      if (unrelated.length > 0) {
+        throw new Error(
+          `Refusing to run init-repo: unrelated files are already staged (${unrelated.join(", ")}). Unstage or commit them first.`
+        );
+      }
+    }
+
+    const preStatus = runCmd("git", ["status", "--porcelain"], targetDir);
+    preExistingClean = preStatus.ok && preStatus.stdout.length === 0;
+    const preBaselineStatus = runCmd("git", ["status", "--porcelain", "--", ...BASELINE_FILES], targetDir);
+    preExistingBaselineDirty = preBaselineStatus.ok && preBaselineStatus.stdout.length > 0;
+  }
+
+  if (!noGithub && !dryRun) {
+    const ghAuth = runCmd("gh", ["auth", "status"], probeDir);
+    if (!ghAuth.ok) {
+      throw new Error(
+        `gh CLI is not authenticated (${ghAuth.stderr || "gh auth status failed"}). Run 'gh auth login' or re-run with '--no-github'.`
+      );
+    }
+  }
+
+  const filesResult = scaffoldBaselineRepoFiles(targetDir, { dryRun, force, repoName });
+
+  let gitInitialized: "initialized" | "already-initialized" | "would-init" = isGitRepoHere
+    ? "already-initialized"
+    : dryRun
+      ? "would-init"
+      : "initialized";
+  let gitBranch = isGitRepoHere ? (preExistingHasHead ? preExistingBranch : "main") : "main";
+  let gitCommitted: "committed" | "nothing-to-commit" | "would-commit" = "nothing-to-commit";
+  let gitClean = isGitRepoHere ? preExistingClean : true;
+
+  if (!dryRun) {
+    if (!isGitRepoHere) {
+      const initRes = runCmd("git", ["init", "-b", "main"], targetDir);
+      if (!initRes.ok) {
+        throw new Error(`git init failed: ${initRes.stderr}`);
+      }
+      gitInitialized = "initialized";
+    } else if (!preExistingHasHead && preExistingBranch !== "main") {
+      const renameRes = runCmd("git", ["symbolic-ref", "HEAD", "refs/heads/main"], targetDir);
+      if (!renameRes.ok) {
+        throw new Error(`Failed to set unborn branch to main: ${renameRes.stderr}`);
+      }
+    }
+
+    const symAfter = runCmd("git", ["symbolic-ref", "--short", "HEAD"], targetDir);
+    if (symAfter.ok && symAfter.stdout.length > 0) {
+      gitBranch = symAfter.stdout;
+    }
+
+    const baselineFiles = BASELINE_FILES.filter((f) => fs.existsSync(path.join(targetDir, f)));
+    if (baselineFiles.length > 0) {
+      const addRes = runCmd("git", ["add", "--", ...baselineFiles], targetDir);
+      if (!addRes.ok) {
+        throw new Error(`git add failed: ${addRes.stderr}`);
+      }
+    }
+
+    const stagedRes =
+      baselineFiles.length > 0
+        ? runCmd("git", ["diff", "--cached", "--name-only", "--", ...baselineFiles], targetDir)
+        : { ok: true, stdout: "", stderr: "" };
+    const hasStaged = stagedRes.ok && stagedRes.stdout.length > 0;
+    const hasHead = runCmd("git", ["rev-parse", "--verify", "HEAD"], targetDir).ok;
+
+    if (hasStaged) {
+      const commitRes = runCmd(
+        "git",
+        ["commit", "-m", "chore: initialize repository baseline", "--only", "--", ...baselineFiles],
+        targetDir
+      );
+      if (!commitRes.ok) {
+        throw new Error(`git commit failed: ${commitRes.stderr}`);
+      }
+      gitCommitted = "committed";
+    } else if (!hasHead) {
+      const commitRes = runCmd("git", ["commit", "--allow-empty", "-m", "chore: initialize repository baseline"], targetDir);
+      if (!commitRes.ok) {
+        throw new Error(`git commit failed: ${commitRes.stderr}`);
+      }
+      gitCommitted = "committed";
+    } else {
+      gitCommitted = "nothing-to-commit";
+    }
+
+    const statusRes = runCmd("git", ["status", "--porcelain"], targetDir);
+    gitClean = statusRes.ok && statusRes.stdout.length === 0;
+  } else {
+    const wouldWriteBaseline = filesResult.actions.some(
+      (a) => a.status === "would-create" || a.status === "would-update"
+    );
+    gitCommitted =
+      wouldWriteBaseline || preExistingBaselineDirty || !preExistingHasHead
+        ? "would-commit"
+        : "nothing-to-commit";
+  }
+
+  let githubStatus: "skipped" | "created-private" | "pushed-origin" | "would-create-private" | "would-push-origin" = "skipped";
+  let githubUrl: string | null = null;
+  let labelStatus: "skipped" | "ensured" | "would-ensure" = "skipped";
+
+  if (!noGithub) {
+    const originCheck = isGitRepoHere || !dryRun
+      ? runCmd("git", ["remote", "get-url", "origin"], targetDir)
+      : { ok: false, stdout: "", stderr: "" };
+    const hasOrigin = originCheck.ok && originCheck.stdout.length > 0;
+
+    if (dryRun) {
+      githubStatus = hasOrigin ? "would-push-origin" : "would-create-private";
+      githubUrl = hasOrigin ? originCheck.stdout : null;
+      labelStatus = "would-ensure";
+    } else {
+      if (!hasOrigin) {
+        const repoSlug = owner ? `${owner}/${repoName}` : repoName;
+        const createRes = runCmd(
+          "gh",
+          ["repo", "create", repoSlug, "--private", "--source=.", "--remote=origin", "--push"],
+          targetDir
+        );
+        if (!createRes.ok) {
+          throw new Error(`gh repo create failed: ${createRes.stderr}`);
+        }
+        githubStatus = "created-private";
+      } else {
+        const pushRes = runCmd("git", ["push", "-u", "origin", gitBranch], targetDir);
+        if (!pushRes.ok) {
+          throw new Error(`git push failed: ${pushRes.stderr}`);
+        }
+        githubStatus = "pushed-origin";
+      }
+
+      const urlRes = runCmd("git", ["remote", "get-url", "origin"], targetDir);
+      githubUrl = urlRes.ok && urlRes.stdout.length > 0 ? urlRes.stdout : null;
+
+      const labelArgs = [
+        "label",
+        "create",
+        ONE_WAY_DOOR_LABEL.name,
+        "--color",
+        ONE_WAY_DOOR_LABEL.color,
+        "--description",
+        ONE_WAY_DOOR_LABEL.description,
+        "--force",
+      ];
+      const ghSlug = githubUrl ? parseGitHubRepoSlug(githubUrl) : null;
+      if (ghSlug) {
+        labelArgs.push("--repo", ghSlug);
+      } else if (owner) {
+        labelArgs.push("--repo", `${owner}/${repoName}`);
+      }
+
+      const labelRes = runCmd("gh", labelArgs, targetDir);
+      if (!labelRes.ok) {
+        throw new Error(`gh label create failed: ${labelRes.stderr}`);
+      }
+      labelStatus = "ensured";
+    }
+  }
+
+  const payload = {
+    targetDir,
+    repoName,
+    dryRun,
+    files: filesResult.actions,
+    git: {
+      initialized: gitInitialized,
+      branch: gitBranch,
+      committed: gitCommitted,
+      clean: gitClean,
+    },
+    github: {
+      status: githubStatus,
+      url: githubUrl,
+      label: ONE_WAY_DOOR_LABEL.name,
+      labelStatus,
+    },
+  };
+
+  if (jsonOut) {
+    console.log(JSON.stringify(payload, null, 2));
+  } else {
+    console.log(`Initialized repo '${repoName}' at ${targetDir}${dryRun ? " [dry-run]" : ""}`);
+    for (const a of filesResult.actions) {
+      console.log(`  ${a.status.padEnd(13)} ${a.file}`);
+    }
+    console.log(`  git: ${gitInitialized}, branch=${gitBranch}, ${gitCommitted}, clean=${gitClean}`);
+    if (noGithub) {
+      console.log("  github: skipped (--no-github)");
+    } else {
+      console.log(`  github: ${githubStatus}${githubUrl ? ` (${githubUrl})` : ""}, label=${ONE_WAY_DOOR_LABEL.name} (${labelStatus})`);
+    }
+  }
+
+  return 0;
+}
+
 function printHelp(): void {
   console.log(`potetobuild <command>
 
 Commands:
   init [dir]             Scaffold .verify/ configs, CI gate, PR template, and lean AGENTS.md
+  init-repo [dir]        Initialize a fresh repo baseline (.gitignore, AGENTS.md, CLAUDE.md, git, private GitHub repo)
   check-doors            Classify changed files as TWO_WAY_DOOR (0) or HUMAN_REVIEW_REQUIRED (2)
   check-boundaries [dir] Enforce directional import boundaries from .verify/boundaries.json
   check-repo [dir]       Verify repo structure, feature map, one-way doors, and opt-in skills
@@ -1403,6 +1698,8 @@ export function runCli(argv: string[]): number {
     switch (command) {
       case "init":
         return cmdInit(rest);
+      case "init-repo":
+        return cmdInitRepo(rest);
       case "check-doors":
         return cmdCheckDoors(rest);
       case "check-boundaries":

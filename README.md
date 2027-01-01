@@ -8,7 +8,7 @@
 
 Instead of reading hundreds of lines of AI-written code, you check three plain answers before merging any pull request: **Did the automatic checks pass?** **Does the Proof Bundle show the real app working?** **Did the AI touch anything risky (auth, billing, database, dependencies)?**
 
-[Quick Start](#quick-start) · [Automated Loops](#the-two-automated-loops) · [Commands](#all-9-agent-commands) · [Limitations](#limitations--what-it-does-and-doesnt-do) · [Technical Reference](#technical-reference)
+[Quick Start](#quick-start) · [Automated Loops](#the-two-automated-loops) · [Commands](#all-10-agent-commands) · [Limitations](#limitations--what-it-does-and-doesnt-do) · [Technical Reference](#technical-reference)
 
 ---
 
@@ -27,13 +27,15 @@ Writing longer rules into `AGENTS.md` or `CLAUDE.md` does not stop AI coding age
 
 ## Quick Start
 
-Install `potetobuild` once on your machine and link its 9 opt-in commands for your coding agents:
+Install `potetobuild` once on your machine and link its 10 opt-in commands for your coding agents:
 
 ```bash
 git clone https://github.com/0xTropics/potetobuild.git
 cd potetobuild
 npm install && npm run build
 node dist/cli/index.js install-skills --target all
+# Optional: expose `potetobuild` globally on PATH for `potetobuild init-repo`
+npm link
 ```
 
 - **Claude Code, Gemini (Antigravity), and Cursor:** linked automatically by `install-skills --target all` into `~/.claude/skills`, `~/.gemini/config/skills`, and `~/.cursor/skills` (preview first with `--dry-run`).
@@ -52,13 +54,10 @@ Most builders work through one of two hands-off loops: **`pb-execute`** to build
 
 Start from a short spec and let `pb-execute` build your app in small, tested, independently graded PRs — pausing only for your product decisions, risky approvals, and merges.
 
-1. **Create an empty GitHub repo** with an initial `main` commit so PR checks have a base branch:
+1. **Initialize a fresh repo** (creates `.gitignore`, starter `AGENTS.md` + `CLAUDE.md`, `main` commit, private GitHub repo, and `one-way-door-approved` label) by running `potetobuild init-repo` in the new folder (or `node <potetobuild-dir>/dist/cli/index.js init-repo` if not `npm link`ed, or `Run pb-init` in an agent thread):
 
 ```bash
-git init -b main
-git remote add origin <your-github-repo-url>
-git commit --allow-empty -m "Initial commit"
-git push -u origin main
+potetobuild init-repo
 ```
 
 2. **Create `docs/PRD.md`** in a fresh agent thread using [`templates/PRD.md`](templates/PRD.md), then commit and push `docs/PRD.md` to `main`:
@@ -154,12 +153,13 @@ It inspects `potetobuild status`, tells you in plain English where the repo stan
 
 ---
 
-## All 9 Agent Commands
+## All 10 Agent Commands
 
-All 9 skills in [`skills/`](skills/) are strictly opt-in (`disable-model-invocation: true`) so they never hijack normal edits, and `pb-execute` / `pb-fix` / `pb-upgrade` never merge or deploy without you.
+All 10 skills in [`skills/`](skills/) are strictly opt-in (`disable-model-invocation: true`) so they never hijack normal edits, and `pb-execute` / `pb-fix` / `pb-upgrade` never merge or deploy without you.
 
 | Command | When to use it | What your agent does |
 | --- | --- | --- |
+| `pb-init` | Brand-new empty folder | Verifies `pb-*` skill links and runs `potetobuild init-repo` (`.gitignore`, starter `AGENTS.md`/`CLAUDE.md`, `main`, private GitHub repo, `one-way-door-approved` label) |
 | `pb-execute` | Build a new app from `docs/PRD.md` | Asks questions once upfront, builds ordered vertical PR slices in isolated worktrees with TDD, full `pb-verify`, and `pb-grade` |
 | `pb-fix` | Fix a bug, screenshot, or task batch | Reproduces bugs RED first, fans non-overlapping items into parallel worktrees, ratchets fixes, and returns one PR table |
 | `pb-bootstrap` | First time on any repo | Sets up boundaries, one-way doors, ESLint rules, CI, `.verify/feature-map.md`, and `.verify/runtime.mjs` |
@@ -180,7 +180,7 @@ Being explicit about boundaries in `v0.5.x`:
 
 - **Supported stack:** Built around **TypeScript / JavaScript, React, and Next.js** using **npm** and **ESLint 9** flat config. Repos on ESLint 8 need an ESLint 9 flat-config upgrade before `potetobuild/eslint` rules can be wired.
 - **Agent & harness portability:**
-  - All CLI checks and 5 skills (**`pb-bootstrap`**, **`pb-verify`**, **`pb-ratchet`**, **`pb-no-comments`**, **`pb-guide`**) work across **Claude Code, Gemini, Codex, and Cursor**.
+  - All CLI checks and 6 skills (**`pb-init`**, **`pb-bootstrap`**, **`pb-verify`**, **`pb-ratchet`**, **`pb-no-comments`**, **`pb-guide`**) work across **Claude Code, Gemini, Codex, and Cursor**.
   - **`pb-execute`**, **`pb-fix`**, **`pb-grade`**, and the review/PR steps in **`pb-upgrade`** currently dispatch **T3 Code**'s orchestration tools (`t3_thread_launch`, `delegate_task`, `pull_request_create`, `watch_pull_request`).
   - `install-skills --target all` links Claude Code, Antigravity/Gemini, and Cursor automatically; for **Codex**, point the agent directly at [`skills/pb-*/SKILL.md`](skills/).
 - **Human-in-the-loop merges & deploys:** `potetobuild` opens PRs and blocks risky edits until `one-way-door-approved` is added, but it **never merges PRs or runs deploys automatically**.
@@ -224,6 +224,7 @@ When bootstrapped in a repository, `potetobuild` adds concrete guardrails that r
 
 ```text
 potetobuild init [dir] [--stack nextjs|node|generic] [--dry-run] [--force] [--json]
+potetobuild init-repo [dir] [--name <repo-name>] [--owner <github-owner>] [--no-github] [--dry-run] [--force] [--json]
 potetobuild check-doors [--base <ref>] [--files <csv>] [--config <path>] [--cwd <dir>] [--json]
 potetobuild check-boundaries [dir] [--config <path>] [--strict-unused] [--json]
 potetobuild check-repo [dir] [--json]
@@ -314,7 +315,7 @@ Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED
 
 6. **Dead-Code (`knip`), Next.js `typecheck`, &amp; Skill Installer (`src/cli/index.ts`, `src/core/skills.ts`):**
    - `init` wires `"check:deadcode": "knip"` into `verify:static` when `knip` is present, and sets `typecheck` to `next typegen && tsc --noEmit` on Next.js 15.5+ repos *only* when `typecheck`/`type-check` is missing (with `tsconfig.json`) or equals plain `tsc --noEmit`; custom scripts and `next` ranges starting below `15.5` are left untouched with a note.
-   - `installSkills` validates `disable-model-invocation: true` and zero `hooks` before symlinking skills into `--target claude|antigravity|cursor|all` (27 symlinks across 9 skills).
+   - `installSkills` validates `disable-model-invocation: true` and zero `hooks` before symlinking skills into `--target claude|antigravity|cursor|all` (30 symlinks across 10 skills).
 
 7. **Workflow Stage Report (`potetobuild status`, `src/core/status.ts`, `src/core/upgrade.ts`):**
    - Split across git fact gathering (`src/cli/index.ts`) and pure classification (`classifyRepoStatus`, `readRepoFileFacts`, `readProofFacts`, `readUpgradeFacts`).
@@ -330,7 +331,7 @@ Exit codes for `check-doors`: `0` = `TWO_WAY_DOOR`, `2` = `HUMAN_REVIEW_REQUIRED
 npm run verify
 ```
 
-This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries --strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app, executes 11 red-to-green proofs (headless Chromium, runtime env guard, `--flow` partial-proof gating, and upgrade-gap detection across temp git repos), and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md`.
+This runs `verify:static` (`typecheck`, `build`, `lint`, `check:deadcode`, `check:repo`, `check:boundaries --strict-unused`, `vitest run`) followed by [`scripts/verify-runtime.mjs`](scripts/verify-runtime.mjs), which scaffolds a temporary Next.js-style fixture app, executes 12 red-to-green proofs (headless Chromium, runtime env guard, `--flow` partial-proof gating, upgrade-gap detection, and `init-repo` baseline/GitHub initialization across temp git repos), and writes a Proof Bundle with inline screenshots and a Mermaid flow diagram to `.verify/artifacts/latest/proof.md`.
 
 Preview and scaffold starter config files directly without an agent:
 
