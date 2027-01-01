@@ -541,6 +541,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
       "pb-fix",
       "pb-grade",
       "pb-guide",
+      "pb-init",
       "pb-no-comments",
       "pb-ratchet",
       "pb-upgrade",
@@ -1018,6 +1019,72 @@ document.getElementById("clear-discount").addEventListener("click", () => {
         "after bumping to #v0.5.1 and wiring assertSafeRuntimeEnv, parseRuntimeArgs, and selectRuntimeFlows, status reported needsUpgrade false, no gaps, and upgradeWarning null at ready-for-task",
     });
 
+    const initRepoRoot = path.join(tmpWorkspace, "proof-12-init-repo");
+    fs.mkdirSync(initRepoRoot, { recursive: true });
+    const stagedBadDir = path.join(initRepoRoot, "staged-env");
+    fs.mkdirSync(stagedBadDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: stagedBadDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(stagedBadDir, ".env"), "SECRET=1\n", "utf8");
+    execFileSync("git", ["add", ".env"], { cwd: stagedBadDir, stdio: "ignore" });
+    const initRepoRed = runCliSubprocess(["init-repo", stagedBadDir, "--no-github"], REPO_ROOT);
+    assert.equal(initRepoRed.status, 1, "init-repo must fail red when unrelated .env is staged");
+    assert.match(initRepoRed.stderr, /unrelated files are already staged/i);
+
+    const stubBin = path.join(initRepoRoot, "stub-bin");
+    const bareRemote = path.join(initRepoRoot, "bare-origin.git");
+    const freshRepoDir = path.join(initRepoRoot, "fresh-project");
+    fs.mkdirSync(stubBin, { recursive: true });
+    fs.mkdirSync(bareRemote, { recursive: true });
+    fs.mkdirSync(freshRepoDir, { recursive: true });
+    execFileSync("git", ["init", "--bare"], { cwd: bareRemote, stdio: "ignore" });
+    const ghLog = path.join(stubBin, "gh.log");
+    fs.writeFileSync(
+      path.join(stubBin, "gh"),
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(ghLog)}, JSON.stringify(args) + "\\n");
+if (args[0] === "repo" && args[1] === "create") {
+  execFileSync("git", ["remote", "add", "origin", ${JSON.stringify(bareRemote)}], { stdio: "inherit" });
+  execFileSync("git", ["push", "-u", "origin", "HEAD"], { stdio: "inherit" });
+}
+process.exit(0);
+`,
+      { mode: 0o755 }
+    );
+    const initRepoGreen = spawnSync(
+      process.execPath,
+      [CLI_PATH, "init-repo", freshRepoDir, "--owner", "0xTropics", "--json"],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${stubBin}${path.delimiter}${process.env.PATH ?? ""}` },
+      }
+    );
+    assert.equal(initRepoGreen.status, 0, `init-repo failed: ${initRepoGreen.stderr}`);
+    const initRepoParsed = JSON.parse(initRepoGreen.stdout);
+    assert.equal(initRepoParsed.git.branch, "main");
+    assert.equal(initRepoParsed.git.committed, "committed");
+    assert.equal(initRepoParsed.git.clean, true);
+    assert.equal(initRepoParsed.github.status, "created-private");
+    assert.equal(initRepoParsed.github.labelStatus, "ensured");
+    const ghCalls = fs.readFileSync(ghLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(ghCalls.some((c) => c[0] === "repo" && c[1] === "create" && c.includes("--private")));
+    assert.ok(ghCalls.some((c) => c[0] === "label" && c.includes("one-way-door-approved")));
+
+    proofRun.addCheck({
+      id: "proof-12-init-repo-baseline",
+      name: "Fresh repo baseline initialization (init-repo)",
+      kind: "mutation",
+      status: "PASS",
+      command: "potetobuild init-repo <dir> --json",
+      redObserved:
+        "init-repo exited 1 and wrote no files when an unrelated .env file was already staged",
+      greenObserved:
+        "init-repo initialized main with baseline .gitignore, AGENTS.md, and CLAUDE.md, created private origin via stub gh, pushed main, and ensured one-way-door-approved label",
+    });
+
     const { doorsStatus: repoDoorsStatus, doorsReasons: repoDoorsReasons } = getRepoDoorInfo();
     const finalized = proofRun.finalize({
       doorsStatus: repoDoorsStatus,
@@ -1028,7 +1095,7 @@ document.getElementById("clear-discount").addEventListener("click", () => {
         '  Code --> Total["Total updates $54.98 -> $44.98"]',
         '  Total --> Clear["Click Clear -> $54.98"]',
       ].join("\n"),
-      summary: "All 11 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
+      summary: "All 12 red-to-green runtime mutation proofs passed in isolated fixture and Chromium.",
     });
 
     const summaryOut = execFileSync(

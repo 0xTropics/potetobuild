@@ -12,6 +12,7 @@ const ALL_SKILLS = [
   "pb-fix",
   "pb-grade",
   "pb-guide",
+  "pb-init",
   "pb-no-comments",
   "pb-ratchet",
   "pb-upgrade",
@@ -362,11 +363,22 @@ Body
     expect(template.indexOf("## Item 2 (Small Feature)")).toBeLessThan(template.indexOf("## Constraints & Decisions"));
   });
 
-  it("installs all 9 skills and every skill passes validation with a short What's next footer", () => {
+  it("pb-init initializes a fresh repo via potetobuild init-repo without picking a stack or running pb-bootstrap", () => {
+    const content = readSkill("pb-init");
+    expect(validateSkillMarkdown("skills/pb-init/SKILL.md", content)).toEqual([]);
+    expect(content).toMatch(/^name: pb-init$/m);
+    expect(content).toContain("potetobuild init-repo");
+    expect(content).toContain("install-skills --target all");
+    expect(content).toContain("one-way-door-approved");
+    expect(content).toMatch(/do not pick a tech stack/i);
+    expect(content).toMatch(/do not[^\n]*pb-bootstrap/i);
+  });
+
+  it("installs all 10 skills and every skill passes validation with a short What's next footer", () => {
     const homeDir = makeTempDir("pb-home-");
     const installed = installSkills({ sourceSkillsDir: REPO_SKILLS_DIR, homeDir, target: "all" });
     expect(installed.skills).toEqual(ALL_SKILLS);
-    expect(installed.actions.filter((a) => a.status === "linked")).toHaveLength(27);
+    expect(installed.actions.filter((a) => a.status === "linked")).toHaveLength(30);
     for (const skill of ALL_SKILLS) {
       expect(fs.lstatSync(path.join(homeDir, ".claude", "skills", skill)).isSymbolicLink()).toBe(true);
     }

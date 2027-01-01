@@ -18,11 +18,15 @@
 
 ## Feature: Runtime Harness and Proof Bundle (`verify:runtime` and `proof-summary`)
 - **Reach:** Run `npm run verify:runtime` followed by `node dist/cli/index.js proof-summary --run-dir .verify/artifacts/latest`
-- **Proof:** Executes 11 red-to-green proofs against a live fixture HTTP app in headless Chromium and isolated temp git repos, tears down spawned processes, and writes non-empty `proof.json`, `proof.md`, and PNG screenshots in `.verify/artifacts/latest/`.
+- **Proof:** Executes 12 red-to-green proofs against a live fixture HTTP app in headless Chromium and isolated temp git repos, tears down spawned processes, and writes non-empty `proof.json`, `proof.md`, and PNG screenshots in `.verify/artifacts/latest/`.
+
+## Feature: Initialize Fresh Repo Baseline (`init-repo`)
+- **Reach:** Run `node dist/cli/index.js init-repo <dir> [--no-github] [--dry-run] [--json]`
+- **Proof:** Merges `.gitignore` defaults without duplicating entries, writes starter `AGENTS.md` (<= 50 lines) and `CLAUDE.md` without clobbering existing files unless `--force`, initializes `main` with a clean baseline commit (no `Co-Authored-By`), and creates/pushes the private GitHub repo plus `one-way-door-approved` label unless `--no-github`.
 
 ## Feature: Opt-In T3 Skill Installer (`install-skills`)
 - **Reach:** Run `node dist/cli/index.js install-skills --target all --home <dir>` and `--uninstall`
-- **Proof:** Creates valid symlinks for all 9 skills (`pb-bootstrap`, `pb-execute`, `pb-fix`, `pb-grade`, `pb-guide`, `pb-no-comments`, `pb-ratchet`, `pb-upgrade`, `pb-verify`) in `.claude/skills`, `.gemini/config/skills`, and `.cursor/skills` (27 symlinks with `--target all`) without touching unrelated skills, and cleanly removes only its own symlinks on `--uninstall`.
+- **Proof:** Creates valid symlinks for all 10 skills (`pb-bootstrap`, `pb-execute`, `pb-fix`, `pb-grade`, `pb-guide`, `pb-init`, `pb-no-comments`, `pb-ratchet`, `pb-upgrade`, `pb-verify`) in `.claude/skills`, `.gemini/config/skills`, and `.cursor/skills` (30 symlinks with `--target all`) without touching unrelated skills, and cleanly removes only its own symlinks on `--uninstall`.
 
 ## Feature: Workflow Stage Report (`status`)
 - **Reach:** Run `node dist/cli/index.js status <dir>` (optionally `--base <ref>` or `--json`)
